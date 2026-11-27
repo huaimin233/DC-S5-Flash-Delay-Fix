@@ -43,10 +43,10 @@
 # 查看当前 RAM 状态、补丁模式与上一张预闪测光统计
 python s5_ttl_fast.py status
 
-# 部署二阶段极速版（默认，~53-74 ms）
+# 部署版本二极速版（默认，~53-74 ms）
 python s5_ttl_fast.py apply
 
-# 部署一阶段稳妥版（仅单预闪，保留原厂降增益防过曝，~117-125 ms）
+# 部署版本一稳妥版（仅单预闪，保留原厂降增益防过曝，~117-125 ms）
 python s5_ttl_fast.py apply --stage1
 
 # 一键回滚恢复原厂 RAM
