@@ -112,3 +112,10 @@ python s5_ttl_fast.py rollback
 | `s5svc.py` | Windows WinUSB 服务模式通信模块 |
 | `verify_sim.py` / `ref_864C9000.bin` | 可选的离线 ARM Thumb-2 仿真校验脚本及参考切片（需安装 `requirements-dev.txt`） |
 | `docs/MEMORY_MAP.md` | 技术架构与全部探明内存地址/字段文档 |
+
+## 免责声明
+项目与 Panasonic 无关，一切使用风险自行承担。
+
+## 致谢
+USER-HFC/Lumix_Tool 提供工具箱、WinUSB 驱动安装、RAM 诊断等工具
+yis2014/Lumix_S5 提供全分区解密和内存地址表等关键信息
