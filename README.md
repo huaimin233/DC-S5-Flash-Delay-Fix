@@ -1,6 +1,5 @@
 # Panasonic Lumix DC-S5 (FW 2.9) TTL 闪光灯快门延迟修复
 
-GitHub 项目页：https://github.com/huaimin233/DC-S5-Flash-Delay-Fix
 
 优化 **Panasonic Lumix DC-S5 一代（MC801，固件 2.9）** 外接 TTL 闪光灯时的快门延迟，将常规 TTL 预闪测光耗时从原厂 **~165–185 ms** 压降至 **`19–35 ms`**，并支持插灯自动 120 fps / 拔灯自动 60 fps（拔掉 USB 脱机生效）。
 
@@ -25,7 +24,7 @@ GitHub 项目页：https://github.com/huaimin233/DC-S5-Flash-Delay-Fix
 
 ### 1. 准备工作
 1. 安装 Windows 版 **Python 3**（官方安装包默认自带 `tkinter`）。
-2. 将 DC-S5 通过 USB 连接电脑并进入临时服务模式（设备 ID `04DA:2370`），用 **Zadig** 将该设备接口绑定为 **WinUSB** 驱动。
+2. 将 DC-S5 通过 USB 连接电脑并进入临时服务模式（设备 ID `04DA:2370`）。
 
 ### 2. 图形界面一键刷写（推荐）
 直接双击 **`启动TTL延迟优化工具.bat`**（或在终端运行 `python s5_ttl_gui.py`）：
