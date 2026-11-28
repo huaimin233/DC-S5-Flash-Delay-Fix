@@ -1,0 +1,4 @@
+# Optional development / offline ARM Thumb-2 emulation dependencies for verify_sim.py
+# Running s5_ttl_gui.py and s5_ttl_fast.py requires only standard Python 3 (with tkinter).
+capstone>=5.0
+unicorn>=2.0

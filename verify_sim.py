@@ -5,9 +5,13 @@ import struct
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
 from unicorn.arm_const import (
+    UC_ARM_REG_LR,
     UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
     UC_ARM_REG_R4,
     UC_ARM_REG_R5,
+    UC_ARM_REG_R6,
     UC_ARM_REG_R7,
     UC_ARM_REG_R9,
     UC_ARM_REG_R10,
@@ -25,61 +29,428 @@ assert len(raw) == 0x1000, f"Expected 4096B ref slice, got {len(raw)}"
 md = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
 
 print("=== 1. VERIFY ORIGINAL BYTES AGAINST STOCK 0x864C9000 SLICE ===")
-for addr, orig, s1, s2, desc in tool.PATCHES:
+for addr, orig, _, desc in tool.PATCH_SPECS:
     off = addr - BASE
     got = raw[off : off + len(orig)]
     assert got == orig, f"Firmware mismatch @{addr:#010x}: got {got.hex()}, expected {orig.hex()}"
-    print(f"  OK {addr:#010x}: orig={orig.hex():8s} -> stage2={s2.hex():8s}  ({desc})")
+    print(f"  OK {addr:#010x}: orig={orig.hex():8s}  ({desc})")
 
-print("\n=== 2. DISASSEMBLE 16B CAVE STUB @ 0x86378000 ===")
-for ins in md.disasm(tool.STUB[:12], tool.CAVE):
-    print(f"  {ins.address:#010x}: {ins.bytes.hex():8s} {ins.mnemonic:8s} {ins.op_str}")
-print(f"  {tool.CAVE + 12:#010x}: {tool.STUB[12:16].hex():8s} .word    {struct.unpack('<I', tool.STUB[12:16])[0]:#010x}")
+print("\n=== 2. VERIFY BL / BW / MOVW ENCODERS ===")
+assert tool.bl(0x864C923E, 0x8671F7D6) == bytes.fromhex("56f2cafa"), "bl encoder mismatch on 0x864C923E"
+assert tool.bl(0x864C9254, 0x866F6B0E) == bytes.fromhex("2df25bfc"), "bl encoder mismatch on 0x864C9254"
+assert tool.bl(0x864C9346, 0x866F6B0E) == bytes.fromhex("2df2e2fb"), "bl encoder mismatch on 0x864C9346"
+assert tool.bl(0x864C93B6, 0x866F6A4E) == bytes.fromhex("2df24afb"), "bl encoder mismatch on 0x864C93B6"
+for pwr in (1, 60, 124, 135, 192, 271, 280, 440, 4095):
+    enc = tool.movw_r0(pwr)
+    dec = tool.decode_movw_r0(enc)
+    ins = list(md.disasm(enc, 0x864C90CA))
+    assert dec == pwr and len(ins) == 1 and ins[0].mnemonic == "movw", f"movw fail for {pwr}: {enc.hex()}"
+print("  OK bl() matches stock FW bit-for-bit; movw_r0() roundtrips cleanly.")
 
-print("\n=== 3. UNICORN EMULATION (STAGE 2 ENTRY & SUB=3 -> OUT=3 STUB) ===")
-base = BASE
-code = bytearray(raw)
-for addr, _, _, s2, _ in tool.PATCHES:
-    off = addr - base
-    code[off : off + len(s2)] = s2
+print("\n=== 3. DISASSEMBLE FULL ADAPTIVE v4.5 CAVE @ 0x86378500 ===")
+adapt_cave = tool.build_adaptive_cave(amb_thresh=38000, bright_min=6)
+for name, s, e in [
+    ("adaptive_get_pf_pwr", 0x000, 0x008),
+    ("adaptive_ae_ready_v44", 0x008, 0x054),
+    ("adaptive_out6_commit", 0x054, 0x060),
+    ("adaptive_out6_entry", 0x060, 0x07C),
+    ("adaptive_decide", 0x07C, 0x094),
+    ("adaptive_decide_core", 0x094, 0x1B4),
+]:
+    print(f"  --- {name} ({tool.ADAPTIVE_CAVE+s:#010x}..{tool.ADAPTIVE_CAVE+e:#010x}) ---")
+    for ins in md.disasm(adapt_cave[s:e], tool.ADAPTIVE_CAVE + s):
+        if ins.address > tool.ADAPTIVE_CAVE + 0x1AA and ins.bytes == b"\x00\x00":
+            break
+        print(f"    {ins.address:#010x}: {ins.bytes.hex():8s} {ins.mnemonic:8s} {ins.op_str}")
 
-# Test A: 0x864C90C6..0x864C90FA sets pf1=150, single_preflash=1
-mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-mu.mem_map(base, 0x1000)
-mu.mem_map(tool.CAVE, 0x1000)
-mu.mem_map(0x20000000, 0x10000)
-mu.mem_map(0x06302000, 0x2000)
-mu.mem_write(base, bytes(code))
-mu.mem_write(tool.CAVE, tool.STUB)
-mu.mem_write(0x06302A3C, struct.pack("<HH", 0x0096, 0x01B8))
+print("\n=== 4. UNICORN EMULATION: NON-ADAPTIVE MODES ===")
 
-SP, R4, EXT = 0x20001000, 0x20002000, 0x20003000
-mu.mem_write(R4 + 0x40, struct.pack("<I", EXT))
-mu.mem_write(EXT + 0x15, bytes([0x01]))
-mu.mem_write(SP + 0x7C, struct.pack("<I", 0))
-mu.reg_write(UC_ARM_REG_SP, SP)
-mu.reg_write(UC_ARM_REG_R4, R4)
-mu.emu_start(0x864C90C6 | 1, 0x864C90FA)
-pf1 = struct.unpack("<I", mu.mem_read(SP + 0x84, 4))[0]
-single = struct.unpack("<I", mu.mem_read(SP + 0x78, 4))[0]
-assert (pf1, single) == (0x0096, 1), f"Unexpected Stage 2 init: pf1={pf1:#x}, single={single}"
-print(f"  PASS Entry (0x864C90C6..90FA): pf1={pf1} (0x{pf1:x}), single_preflash={single}")
 
-# Test B: 0x864C9600 -> 0x86378000 -> 0x864C984E register restoration
-mu.reg_write(UC_ARM_REG_SP, SP)
-mu.reg_write(UC_ARM_REG_R4, 0x12345678)
-mu.reg_write(UC_ARM_REG_R5, 0x08AB1078)
-mu.reg_write(UC_ARM_REG_R7, 0x090C2ADC)
-mu.reg_write(UC_ARM_REG_R9, 0)
-mu.reg_write(UC_ARM_REG_R10, 0xDEADBEEF)
-mu.reg_write(UC_ARM_REG_R11, 0x08B441EC)
-mu.emu_start(0x864C9600 | 1, 0x864C984E)
-assert mu.reg_read(UC_ARM_REG_PC) == 0x864C984E
-assert mu.reg_read(UC_ARM_REG_R4) == 0x12345678
-assert mu.reg_read(UC_ARM_REG_R5) == 0x090C2F88
-assert mu.reg_read(UC_ARM_REG_R7) == 1
-assert mu.reg_read(UC_ARM_REG_R9) == 0
-assert mu.reg_read(UC_ARM_REG_R10) == 0x08AB1078
-assert mu.reg_read(UC_ARM_REG_R11) == 0x08B441EC
-print("  PASS Stub  (0x864C9600->0x86378000->0x864C984E): all registers restored cleanly!")
+def run_entry_case(mode, pf_power, exp_pf1, exp_single, exp_buf120, exp_skip_ae, exp_cave_kind):
+    pmap, cave_kind = tool.build_mode_patches(mode, pf_power=pf_power)
+    assert cave_kind == exp_cave_kind, f"{mode}: cave_kind={cave_kind} != {exp_cave_kind}"
+    code = bytearray(raw)
+    for addr, patch_bytes in pmap.items():
+        code[addr - BASE : addr - BASE + len(patch_bytes)] = patch_bytes
+
+    mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    mu.mem_map(BASE, 0x1000)
+    mu.mem_map(tool.CAVE, 0x1000)
+    mu.mem_map(0x20000000, 0x10000)
+    mu.mem_map(0x06302000, 0x2000)
+    mu.mem_write(BASE, bytes(code))
+    if cave_kind == "STUB":
+        mu.mem_write(tool.CAVE, tool.STUB)
+    mu.mem_write(0x06302A3C, struct.pack("<HH", 0x0096, 0x01B8))
+
+    SP, R4, EXT = 0x20001000, 0x20002000, 0x20003000
+    mu.mem_write(R4 + 0x24, struct.pack("<H", 120))
+    mu.mem_write(R4 + 0x40, struct.pack("<I", EXT))
+    mu.mem_write(EXT + 0x15, bytes([0x01]))
+    mu.mem_write(SP + 0x7C, struct.pack("<I", 0))
+
+    mu.reg_write(UC_ARM_REG_SP, SP)
+    mu.reg_write(UC_ARM_REG_R4, R4)
+    mu.reg_write(UC_ARM_REG_R0, 120)
+    mu.emu_start(0x864C907C | 1, 0x864C9088)
+    buf120 = struct.unpack("<I", mu.mem_read(SP + 0x74, 4))[0]
+    assert buf120 == exp_buf120
+
+    mu.reg_write(UC_ARM_REG_SP, SP)
+    mu.reg_write(UC_ARM_REG_R4, R4)
+    mu.emu_start(0x864C90C6 | 1, 0x864C90FA)
+    pf1 = struct.unpack("<I", mu.mem_read(SP + 0x84, 4))[0]
+    single = struct.unpack("<I", mu.mem_read(SP + 0x78, 4))[0]
+    assert (pf1, single) == (exp_pf1, exp_single)
+
+    ae_skipped = (pmap[0x864C9254] == bytes.fromhex("00bf00bf") and pmap[0x864C93C0] == bytes.fromhex("00bf"))
+    assert ae_skipped == exp_skip_ae
+
+    if cave_kind == "STUB":
+        mu.reg_write(UC_ARM_REG_SP, SP)
+        mu.reg_write(UC_ARM_REG_R4, 0x12345678)
+        mu.reg_write(UC_ARM_REG_R5, 0x08AB1078)
+        mu.reg_write(UC_ARM_REG_R7, 0x090C2ADC)
+        mu.reg_write(UC_ARM_REG_R9, 0)
+        mu.reg_write(UC_ARM_REG_R10, 0xDEADBEEF)
+        mu.reg_write(UC_ARM_REG_R11, 0x08B441EC)
+        mu.emu_start(0x864C9600 | 1, 0x864C984E)
+        assert mu.reg_read(UC_ARM_REG_PC) == 0x864C984E
+        assert mu.reg_read(UC_ARM_REG_R5) == 0x090C2F88
+        assert mu.reg_read(UC_ARM_REG_R7) == 1
+        assert mu.reg_read(UC_ARM_REG_R10) == 0x08AB1078
+
+    label = f"{mode}" + (f" --pf-power {pf_power}" if pf_power is not None else "")
+    print(f"  PASS {label:28s}: buf120={buf120}, pf1={pf1:3d}, single={single}, skip_ae={int(ae_skipped)}, cave={cave_kind}")
+
+
+run_entry_case("stock-opt",   None, 150, 0, 1, False, "NONE")
+run_entry_case("safe-single", None, 280, 1, 1, False, "STUB")
+run_entry_case("safe-single", 135,  135, 1, 1, False, "STUB")
+ins_merge = list(md.disasm(bytes.fromhex("07e0"), 0x864C98F6))
+assert len(ins_merge) == 1 and ins_merge[0].mnemonic == "b" and ins_merge[0].op_str == "#0x864c9908"
+print(f"  PASS out3->out4 merge (0x864C98F6): {ins_merge[0].mnemonic} {ins_merge[0].op_str}")
+
+print("\n=== 5. UNICORN FULL-BRANCH EMULATION: ADAPTIVE MODE ===")
+
+
+def run_adaptive_case(
+    name, amb_vals, live_sv, exp_tier, exp_pf, exp_skip_ae, exp_bright,
+    act_av=768, dist_mm=1024, bounce=False, via_out6=False,
+    null_mode=None, mode_pair=(2, 2), ae_valid=1, ae_pending=0, sl_sv_override=None, sl_tv_override=None,
+    cave_kwargs=None, bounce_report=True, ext_b24_override=None, exp_dist_mm=None, exp_bounce_state=None, exp_dv=None,
+):
+    pmap, cave_kind = tool.build_mode_patches("adaptive")
+    assert cave_kind == "ADAPTIVE"
+    code = bytearray(raw)
+    for addr, patch_bytes in pmap.items():
+        code[addr - BASE : addr - BASE + len(patch_bytes)] = patch_bytes
+
+    mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    mu.mem_map(BASE, 0x1000)
+    mu.mem_map(tool.CAVE, 0x1000)    # covers STUB @0x86378000 and ADAPTIVE v4.5 @0x86378500
+    mu.mem_map(0x866F6000, 0x2000)   # mock 0x866F6A4E & 0x866F6B0E
+    mu.mem_map(0x8671F000, 0x1000)   # mock 0x8671F7D6 (slow-shutter LV exit)
+    mu.mem_map(0x08AAC000, 0x1000)   # SENSOR_MODE_ADDR (0x08AAC218)
+    mu.mem_map(0x08B44000, 0x4000)   # SL/ACT AE structs + [r4+0x0c] + FOCUS_DIST_ADDR (0x08B46B54)
+    mu.mem_map(0x08C37000, 0x2000)   # live 144-zone array
+    mu.mem_map(0x090C5000, 0x1000)   # EXT_FLASH_STRUCT_ADDR (0x090C51E8)
+    mu.mem_map(0x20000000, 0x10000)  # stack + r4 + AE_OBJ
+
+    mu.mem_write(BASE, bytes(code))
+    mu.mem_write(tool.CAVE, tool.STUB)
+    cave_bytes = tool.build_adaptive_cave(
+        **({"amb_thresh": 38000, "bright_min": 6, "bounce_report": bounce_report} | (cave_kwargs or {}))
+    )
+    assert tool.classify_adaptive_cave(cave_bytes) == "ADAPTIVE_V45", f"{name}: classify_adaptive_cave failed!"
+    mu.mem_write(tool.ADAPTIVE_CAVE, cave_bytes)
+    mu.mem_write(0x866F6B0E, bytes.fromhex("42207047"))
+    mu.mem_write(0x866F6A4E, bytes.fromhex("77207047"))
+    mu.mem_write(0x8671F7D6, bytes.fromhex("a52001490870704700bf") + struct.pack("<I", 0x20008000))
+    mu.mem_write(0x20008000, b"\x00")
+
+    SP, R4, AE_OBJ = 0x20001000, 0x20002000, 0x20005000
+    AE_PTR_PTR = 0x08B44718
+    AE_ARR = 0x08C37BBC
+    mu.mem_write(R4 + 0x00, struct.pack("<I", AE_OBJ))
+    mu.mem_write(R4 + 0x40, struct.pack("<I", tool.EXT_FLASH_STRUCT_ADDR))
+    b24 = (0x2E if bounce else 0x2F) if ext_b24_override is None else ext_b24_override
+    mu.mem_write(tool.EXT_FLASH_STRUCT_ADDR + 0x24, bytes([b24]))
+    mu.mem_write(tool.FOCUS_DIST_ADDR, struct.pack("<I", dist_mm))
+    if null_mode == "outer":
+        mu.mem_write(R4 + 0x0C, struct.pack("<I", 0))
+    elif null_mode == "inner":
+        mu.mem_write(R4 + 0x0C, struct.pack("<I", AE_PTR_PTR))
+        mu.mem_write(AE_PTR_PTR, struct.pack("<I", 0))
+    else:
+        mu.mem_write(R4 + 0x0C, struct.pack("<I", AE_PTR_PTR))
+        mu.mem_write(AE_PTR_PTR, struct.pack("<I", AE_ARR))
+        mu.mem_write(AE_ARR, struct.pack("<144I", *amb_vals))
+
+    mu.mem_write(tool.SENSOR_MODE_ADDR, struct.pack("<II", *mode_pair))
+    mu.mem_write(AE_OBJ + 0xB7C, struct.pack("<BBH", ae_valid, 0xAB, ae_pending))
+    mu.mem_write(tool.LIVE_ACT_SV_ADDR, struct.pack("<h", live_sv))
+    mu.mem_write(tool.SL_AE_BASE_ADDR + 0x00, struct.pack("<h", 1769 if sl_tv_override is None else sl_tv_override))
+    mu.mem_write(tool.SL_AE_BASE_ADDR + 0x08, struct.pack("<h", act_av))
+    mu.mem_write(tool.SL_AE_BASE_ADDR + 0x36, struct.pack("<h", live_sv if sl_sv_override is None else sl_sv_override))
+    mu.mem_write(tool.ACT_AE_BASE_ADDR + 0x00, struct.pack("<h", act_av))
+    mu.mem_write(tool.ACT_AE_BASE_ADDR + 0x04, struct.pack("<h", 1764))
+    mu.mem_write(tool.ACT_AE_BASE_ADDR + 0x06, struct.pack("<h", live_sv))
+
+    mu.mem_write(SP + 0x84, struct.pack("<I", 999))  # stale pf_pwr from previous shot
+    if via_out6:
+        mu.reg_write(UC_ARM_REG_SP, SP)
+        mu.reg_write(UC_ARM_REG_R0, 3)
+        mu.reg_write(UC_ARM_REG_R1, 1)
+        mu.reg_write(UC_ARM_REG_R4, R4)
+        mu.reg_write(UC_ARM_REG_R5, 0x55556666)
+        mu.reg_write(UC_ARM_REG_R6, 0x77778888)
+        mu.reg_write(UC_ARM_REG_R7, 0x9999AAAA)
+        mu.emu_start(0x864C923E | 1, 0x864C9242)
+        assert mu.mem_read(0x20008000, 1) == b"\xa5", f"{name}: stock 0x8671F7D6 was NOT called!"
+        assert mu.reg_read(UC_ARM_REG_SP) == SP, f"{name}: SP corrupted in out6_entry!"
+        assert mu.reg_read(UC_ARM_REG_R4) == R4, f"{name}: R4 corrupted in out6_entry!"
+        assert mu.reg_read(UC_ARM_REG_R5) == 0x55556666, f"{name}: R5 corrupted in out6_entry!"
+        assert mu.reg_read(UC_ARM_REG_R6) == 0x77778888, f"{name}: R6 corrupted in out6_entry!"
+        assert mu.reg_read(UC_ARM_REG_R7) == 0x9999AAAA, f"{name}: R7 corrupted in out6_entry!"
+        pf_same_frame = struct.unpack("<I", mu.mem_read(SP + 0x84, 4))[0]
+        assert pf_same_frame == exp_pf, f"{name}: out6 Frame0 [sp,#0x84]={pf_same_frame} != {exp_pf}!"
+
+        mu.reg_write(UC_ARM_REG_SP, SP)
+        mu.reg_write(UC_ARM_REG_R0, AE_OBJ)
+        mu.reg_write(UC_ARM_REG_R1, 0x33334444)
+        mu.reg_write(UC_ARM_REG_R4, R4)
+        mu.emu_start(0x864C9346 | 1, 0x864C934A)
+        called_ae_drop = (mu.reg_read(UC_ARM_REG_R0) == 0x42)
+        assert called_ae_drop == (exp_skip_ae == 0), f"{name}: out6_commit called_ae_drop={called_ae_drop}, exp_skip_ae={exp_skip_ae}"
+        if called_ae_drop:
+            assert mu.reg_read(UC_ARM_REG_R1) == 0x33334444, f"{name}: R1 corrupted in out6_commit!"
+    else:
+        mu.reg_write(UC_ARM_REG_SP, SP)
+        mu.reg_write(UC_ARM_REG_R0, AE_OBJ)
+        mu.reg_write(UC_ARM_REG_R1, 0x33334444)
+        mu.reg_write(UC_ARM_REG_R4, R4)
+        mu.reg_write(UC_ARM_REG_R5, 0x55556666)
+        mu.reg_write(UC_ARM_REG_R6, 0x77778888)
+        mu.reg_write(UC_ARM_REG_R7, 0x9999AAAA)
+        mu.emu_start(0x864C9254 | 1, 0x864C9258)
+        assert mu.reg_read(UC_ARM_REG_SP) == SP, f"{name}: SP corrupted!"
+        assert mu.reg_read(UC_ARM_REG_R4) == R4, f"{name}: R4 corrupted!"
+        assert mu.reg_read(UC_ARM_REG_R5) == 0x55556666, f"{name}: R5 corrupted!"
+        assert mu.reg_read(UC_ARM_REG_R6) == 0x77778888, f"{name}: R6 corrupted!"
+        assert mu.reg_read(UC_ARM_REG_R7) == 0x9999AAAA, f"{name}: R7 corrupted!"
+        pf_same_frame = struct.unpack("<I", mu.mem_read(SP + 0x84, 4))[0]
+        assert pf_same_frame == exp_pf, f"{name}: [sp,#0x84]={pf_same_frame} != {exp_pf}!"
+        called_ae_drop = (mu.reg_read(UC_ARM_REG_R0) == 0x42)
+        assert called_ae_drop == (exp_skip_ae == 0), f"{name}: called_ae_drop={called_ae_drop}, exp_skip_ae={exp_skip_ae}"
+        if called_ae_drop:
+            assert mu.reg_read(UC_ARM_REG_R1) == 0x33334444, f"{name}: R1 corrupted before tail-call!"
+
+    st = struct.unpack("<HBBHBBhHIhhIHhBB", mu.mem_read(tool.ADAPTIVE_STATE, 30))
+    (st_pf, st_skip, st_tier, st_amb, st_br, st_bmin, st_sv, st_th, st_hits,
+     st_av, st_R, st_o6, st_dmm, st_dv, st_bnc, st_brpt) = st
+    want_bnc = (2 if not bounce_report else int(bounce)) if exp_bounce_state is None else exp_bounce_state
+    assert (st_pf, st_skip, st_tier, st_br, st_bmin, st_sv, st_hits, st_av, st_o6, st_bnc, st_brpt) == (
+        exp_pf, exp_skip_ae, exp_tier, exp_bright, 6, live_sv, 1, act_av, int(via_out6), want_bnc, int(bounce_report)
+    ), f"{name}: bad state {st}"
+    if exp_dist_mm is not None:
+        assert st_dmm == exp_dist_mm, f"{name}: dist_mm={st_dmm} != {exp_dist_mm}"
+    if exp_dv is not None:
+        assert st_dv == exp_dv, f"{name}: Dv={st_dv} != {exp_dv}"
+    assert st_R == live_sv - act_av - st_dv, f"{name}: R={st_R} != sv-av-dv={live_sv-act_av-st_dv}"
+
+    # Step B: Emulate Frame 1 entry 0x864C90C6..0x864C90DA
+    mu.mem_write(SP + 0x7C, struct.pack("<I", 0))
+    mu.reg_write(UC_ARM_REG_SP, SP)
+    mu.emu_start(0x864C90C6 | 1, 0x864C90DA)
+    pf_stack = struct.unpack("<I", mu.mem_read(SP + 0x84, 4))[0]
+    assert pf_stack == exp_pf
+
+    # Step C: Emulate Frame 1 sub=0 AE sync 0x864C93B6..0x864C93BA
+    FLASH_ST = 0x20004000
+    mu.mem_write(FLASH_ST, bytes(0x20))
+    mu.reg_write(UC_ARM_REG_SP, SP)
+    mu.reg_write(UC_ARM_REG_R0, AE_OBJ)
+    mu.reg_write(UC_ARM_REG_R1, 0xBBBB0002)
+    mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+    mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+    r0_ae = mu.reg_read(UC_ARM_REG_R0)
+    if exp_skip_ae == 1:
+        assert r0_ae == 1, f"{name}: valid+settled sensor should return 1, got {r0_ae}"
+        mu.mem_write(tool.SENSOR_MODE_ADDR, struct.pack("<II", 2, 0))
+        mu.reg_write(UC_ARM_REG_SP, SP); mu.reg_write(UC_ARM_REG_R0, AE_OBJ); mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+        mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+        assert mu.reg_read(UC_ARM_REG_R0) == 0, f"{name}: mode_req!=mode_act MUST return 0!"
+        mu.mem_write(tool.SENSOR_MODE_ADDR, struct.pack("<II", 2, 2))
+        mu.mem_write(AE_OBJ + 0xB7C, struct.pack("<BBH", 0, 0, 0))
+        mu.reg_write(UC_ARM_REG_SP, SP); mu.reg_write(UC_ARM_REG_R0, AE_OBJ); mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+        mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+        assert mu.reg_read(UC_ARM_REG_R0) == 0, f"{name}: AE_VALID==0 MUST return 0!"
+        mu.mem_write(AE_OBJ + 0xB7C, struct.pack("<BBH", 1, 0, 2))
+        mu.reg_write(UC_ARM_REG_SP, SP); mu.reg_write(UC_ARM_REG_R0, AE_OBJ); mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+        mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+        assert mu.reg_read(UC_ARM_REG_R0) == 0, f"{name}: AE_PENDING>0 MUST return 0!"
+        mu.mem_write(AE_OBJ + 0xB7C, struct.pack("<BBH", 1, 0, 0))
+        mu.mem_write(tool.ACT_AE_BASE_ADDR + 0x04, struct.pack("<h", 1008))
+        mu.reg_write(UC_ARM_REG_SP, SP); mu.reg_write(UC_ARM_REG_R0, AE_OBJ); mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+        mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+        assert mu.reg_read(UC_ARM_REG_R0) == 0, f"{name}: Tv transient MUST return 0!"
+        mu.mem_write(tool.ACT_AE_BASE_ADDR + 0x04, struct.pack("<h", 1764))
+        mu.mem_write(FLASH_ST + 3, bytes([12]))
+        mu.mem_write(tool.SL_AE_BASE_ADDR + 0x36, struct.pack("<h", live_sv - 255))
+        mu.reg_write(UC_ARM_REG_SP, SP); mu.reg_write(UC_ARM_REG_R0, AE_OBJ); mu.reg_write(UC_ARM_REG_R5, FLASH_ST)
+        mu.emu_start(0x864C93B6 | 1, 0x864C93BA)
+        assert mu.reg_read(UC_ARM_REG_R0) == 0, f"{name}: Sv transient MUST NOT bail out at wait_cnt==12!"
+    else:
+        assert r0_ae == 0x77
+        assert mu.reg_read(UC_ARM_REG_R1) == 0xBBBB0002
+
+    print(
+        f"  PASS {name:28s}: D={st_dmm:5d}mm bnc={st_bnc} Dv={st_dv:+5d} R={st_R:+5d} o6={st_o6} -> "
+        f"T{st_tier} pf={pf_stack:3d} skip={st_skip} drop={int(called_ae_drop)}"
+    )
+
+
+base_arr = [5000] * 144
+arr_1bulb = base_arr[:];  arr_1bulb[10] = 55000
+arr_1hot  = base_arr[:];  arr_1hot[10]  = 41000  # like Shot #4 (amb_max=41k, 1 zone)
+arr_5zone = base_arr[:]
+for idx in (0, 1, 2, 3, 4):
+    arr_5zone[idx] = 42000
+arr_6zone = base_arr[:]
+for idx in (0, 1, 2, 3, 4, 5):
+    arr_6zone[idx] = 38000
+arr_day = [45000] * 144
+arr_dim = base_arr[:]; arr_dim[50] = 18242
+
+# 1. Standard 1m F2.8 (av=768, Dv=0) equivalence tests
+run_adaptive_case("indoor_high_sv_1m_f28",       arr_dim,   1000, 3, 135, 1, 0)                  # R=+232 -> T3(135)
+run_adaptive_case("indoor_mid_sv_1m_f28",        arr_dim,    512, 2, 192, 1, 0)                  # R=-256 -> T2(192)
+run_adaptive_case("indoor_low_sv_1m_f28",        arr_dim,    256, 1, 271, 1, 0)                  # R=-512 -> T1(271)
+run_adaptive_case("five_bright_mid_sv_fast",     arr_5zone,  512, 2, 192, 1, 5)                  # R=-256, +256=0 <384 -> T2(192)
+run_adaptive_case("daylight_iso100_fb_280",      arr_day,    200, 0, 280, 0, 144)                # R_fb=200 <384 -> FB-BRIGHT(280)
+run_adaptive_case("bright_mid_iso_fb_192",       arr_6zone,  512, 0, 192, 0, 6)                  # R_fb=512 -> FB-BRIGHT(-2EV/192)
+run_adaptive_case("bright_high_iso_fb_135",      arr_6zone, 1000, 0, 135, 0, 6)                  # R_fb=1000 -> FB-BRIGHT(-2EV/135!)
+# 2. Focus distance D + Aperture Av + Bounce tests (R = Sv - Av - Dv)
+run_adaptive_case("macro_0.15m_close_fb_135",    arr_dim,    256, 5, 135, 0, 0, dist_mm=150)     # Dv=-1448, R=+936 -> T5 FB-CLOSE(-2EV/135)!
+run_adaptive_case("closeup_0.35m_iso400_fb",     arr_dim,    512, 5, 135, 0, 0, dist_mm=350)     # Dv~-792, R~+536 -> T5 FB-CLOSE(-2EV/135)!
+run_adaptive_case("far_4m_iso1600_f4_t1_271",    arr_dim,   1024, 1, 271, 1, 0, act_av=1024, dist_mm=4000)   # Dv=+1000, R=-1000 -> T1(271)!
+run_adaptive_case("inf_iso4000_f36_t1_271",      arr_dim,   1365, 1, 271, 1, 0, act_av=946,  dist_mm=0x7fffffff) # Dv=+1024, R=-605 -> T1(271)!
+run_adaptive_case("manual_lens_d0_neutral",      arr_dim,    800, 3, 135, 1, 0, dist_mm=0, exp_dist_mm=0, exp_dv=0)
+# 2b. Invalid focus distance filter + unpopulated ext+0x24 + bounce_report=False compatibility mode (v4.5!)
+run_adaptive_case("invalid_dist_0xffffffff",     arr_dim,    800, 3, 135, 1, 0, dist_mm=0xFFFFFFFF, exp_dist_mm=0, exp_dv=0)
+run_adaptive_case("invalid_dist_0x800000ff",     arr_dim,    800, 3, 135, 1, 0, dist_mm=0x800000FF, exp_dist_mm=0, exp_dv=0)
+run_adaptive_case("invalid_dist_tiny_10mm",      arr_dim,    800, 3, 135, 1, 0, dist_mm=10,         exp_dist_mm=0, exp_dv=0)
+run_adaptive_case("ext_b24_zero_no_false_bnc",   arr_dim,    256, 5, 135, 0, 0, dist_mm=150, ext_b24_override=0x00, exp_bounce_state=0)
+run_adaptive_case("no_bounce_rpt_0.2m_compat",   arr_dim,    512, 2, 192, 1, 0, dist_mm=200, bounce_report=False, exp_bounce_state=2, exp_dv=0)
+run_adaptive_case("no_bounce_rpt_3m_bnc_compat", arr_dim,    800, 3, 135, 1, 0, dist_mm=3000, bounce=True, bounce_report=False, exp_bounce_state=2, exp_dv=0)
+run_adaptive_case("no_bounce_rpt_hot_fb135",     arr_dim,   1365, 5, 135, 0, 0, act_av=946, dist_mm=3000, bounce_report=False, exp_bounce_state=2, exp_dv=0)
+run_adaptive_case("bounce_90deg_0.2m_no_choke",  arr_dim,    768, 1, 271, 1, 0, dist_mm=200, bounce=True)  # bounce ignores 0.2m -> Dv=+512, R=-512 -> T1(271)!
+run_adaptive_case("bounce_90deg_iso4000_f36",    arr_dim,   1365, 2, 192, 1, 0, act_av=946, dist_mm=200, bounce=True) # Dv=+512, R=-93 -> T2(192)!
+run_adaptive_case("high_iso_small_ap_f8_t1",     arr_dim,   1024, 1, 271, 1, 0, act_av=1536)     # R=-512 -> T1(271)
+run_adaptive_case("low_iso_wide_ap_f14_t3",      arr_dim,    256, 3, 135, 1, 0, act_av=256)      # R=0 -> T3(135)
+# 3. Ambient headroom guard (reproduces Shot #4 overexposure fix!)
+run_adaptive_case("shot4_amb41k_iso4000_fb135",  arr_1hot,  1352, 5, 135, 0, 1, act_av=946, dist_mm=1400)    # R~+180, +256=436>=384 -> T5 FB-CLOSE(-2EV/135)!
+run_adaptive_case("shot1_dim_iso4000_1.4m_fast", arr_dim,   1303, 3, 135, 1, 0, act_av=946, dist_mm=1400)    # R~+130, amb<30k -> T3 FAST-HIGH(135)!
+# 4. Slow-shutter LiveView out=6 + dynamic -2EV fallback power (reproduces Shots #2/#3/#5/#6/#7 fix!)
+run_adaptive_case("out6_shot5_iso4000_fb135",    arr_dim,   1365, 4, 135, 0, 0, act_av=946, dist_mm=1400, via_out6=True, sl_sv_override=1000) # R_fb~+1140 -> FB-UNSTABLE(-2EV/135)!
+run_adaptive_case("out6_dim_iso100_fb280",       arr_dim,    100, 4, 280, 0, 0, act_av=946, dist_mm=1400, via_out6=True, sl_sv_override=0)    # R_fb<384 -> FB-UNSTABLE(-2EV/280)!
+run_adaptive_case("out6_indoor_fast_f53_t2",     arr_dim,   1024, 2, 192, 1, 0, act_av=1227, dist_mm=1024, via_out6=True)
+# 5. Hardware stability & null pointer guards
+run_adaptive_case("eco120_modeswitch_fb135",     arr_dim,   1000, 4, 135, 0, 0, mode_pair=(2, 0))
+run_adaptive_case("ae_blanked_frame0_fb192",     arr_dim,    512, 4, 192, 0, 0, ae_valid=0)
+run_adaptive_case("null_outer_ptr_guard",        base_arr,   200, 0, 280, 0, 144, null_mode="outer")
+run_adaptive_case("null_inner_ptr_guard",        base_arr,  1000, 0, 135, 0, 144, null_mode="inner")
+
+custom_pwrs = {"pf_low": 260, "pf_mid": 180, "pf_high": 124, "pf_fallback": 290}
+assert tool.parse_adaptive_cave_powers(tool.build_adaptive_cave(**custom_pwrs)) == (260, 180, 124, 290)
+run_adaptive_case("custom_tiers_low_R",          arr_dim,    200, 1, 260, 1, 0, cave_kwargs=custom_pwrs)
+run_adaptive_case("custom_tiers_mid_R",          arr_dim,    512, 2, 180, 1, 0, cave_kwargs=custom_pwrs)
+run_adaptive_case("custom_tiers_high_R",         arr_dim,   1000, 3, 124, 1, 0, cave_kwargs=custom_pwrs)
+run_adaptive_case("custom_tiers_fb_low_sv",      arr_6zone,  200, 0, 290, 0, 6, cave_kwargs=custom_pwrs)
+run_adaptive_case("custom_tiers_fb_high_sv",     arr_6zone, 1000, 0, 124, 0, 6, cave_kwargs=custom_pwrs)
+
+print("\n=== 6. CAPSTONE + UNICORN VERIFICATION: STANDALONE FLASH120 HOOK ===")
+f120_cave = tool.build_flash120_cave(dfd120=False)
+assert tool.classify_flash120_cave(f120_cave) == "FLASH120_EVF"
+assert tool.classify_flash120_cave(tool.build_flash120_cave(dfd120=True)) == "FLASH120_DFD"
+ins_stage = list(md.disasm(tool.FLASH120_HOOK_STAGE, tool.FLASH120_HOOK_ADDR))
+assert len(ins_stage) == 1 and ins_stage[0].mnemonic == "b" and ins_stage[0].op_str == f"#{tool.FLASH120_HOOK_ADDR + 4:#x}"
+print(f"  OK staged 16-bit branch: {ins_stage[0].mnemonic} {ins_stage[0].op_str}")
+for ins in md.disasm(f120_cave[:0xC0], tool.FLASH120_CAVE):
+    if ins.address >= tool.FLASH120_CAVE + 0x84 and ins.bytes == b"\x00\x00":
+        break
+    print(f"    {ins.address:#010x}: {ins.bytes.hex():8s} {ins.mnemonic:8s} {ins.op_str}")
+
+
+def run_flash120_case(
+    name, init_tbl_name, init_live_fps, ui_cmd_val, req0_in, exp_tbl_name, exp_req0, exp_switches,
+    req15_in=0, req18_in=0, other_slot=None, arb_state_in=0, init_pending=0, exp_pending=None, dfd120=False,
+):
+    mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    mu.mem_map(0x86378000, 0x1000)
+    mu.mem_map(0x86805000, 0x1000)
+    mu.mem_map(0x86FAF000, 0x1000)
+    mu.mem_map(0x08AAB000, 0x1000)
+    mu.mem_map(0x08B44000, 0x1000)
+    mu.mem_map(0x08CC1000, 0x1000)
+    mu.mem_map(0x20000000, 0x4000)
+
+    cave = bytearray(tool.build_flash120_cave(dfd120=dfd120))
+    cave[0xFE] = init_pending
+    mu.mem_write(tool.FLASH120_CAVE, bytes(cave))
+    mu.mem_write(tool.FLASH120_HOOK_ADDR, tool.BL_FLASH120)
+    t0 = tool.TBL0_PROFILES[init_tbl_name]
+    t18 = tool.TBL18_PROFILES[init_tbl_name]
+    mu.mem_write(tool.TBL0_ADDR, struct.pack("<5I", 0x00, *t0))
+    mu.mem_write(tool.TBL18_ADDR, struct.pack("<5I", 0x12, *t18))
+    mu.mem_write(tool.REQ_SLOTS_ADDR - 0x14, struct.pack("<I", arb_state_in))
+    mu.mem_write(tool.REQ_SLOTS_ADDR, struct.pack("<I", req0_in))
+    mu.mem_write(tool.REQ_SLOTS_ADDR + 15 * 4, struct.pack("<I", req15_in))
+    mu.mem_write(tool.REQ_SLOTS_ADDR + 18 * 4, struct.pack("<I", req18_in))
+    if other_slot is not None:
+        mu.mem_write(tool.REQ_SLOTS_ADDR + other_slot * 4, struct.pack("<I", 1))
+    mu.mem_write(tool.LIVE_FPS_ADDR, struct.pack("<I", init_live_fps))
+    mu.mem_write(tool.EXT_FLASH_DET_ADDR, struct.pack("<H", ui_cmd_val))
+
+    SP, PKT = 0x20002000, 0x20003000
+    mu.reg_write(UC_ARM_REG_SP, SP)
+    mu.reg_write(UC_ARM_REG_R0, 1)
+    mu.reg_write(UC_ARM_REG_R4, PKT)
+    mu.reg_write(UC_ARM_REG_R5, 0x55667788)
+    mu.emu_start(tool.FLASH120_HOOK_ADDR | 1, tool.FLASH120_HOOK_ADDR + 4)
+
+    assert mu.reg_read(UC_ARM_REG_SP) == SP
+    assert mu.reg_read(UC_ARM_REG_R0) == 1
+    assert mu.reg_read(UC_ARM_REG_R4) == PKT
+    assert mu.reg_read(UC_ARM_REG_R5) == 0x55667788
+    assert mu.mem_read(PKT + 0x1A2, 1) == b"\x01", f"{name}: displaced strb.w [r4, #0x1a2] not executed!"
+
+    got_t0 = struct.unpack("<5I", mu.mem_read(tool.TBL0_ADDR, 20))
+    got_t18 = struct.unpack("<5I", mu.mem_read(tool.TBL18_ADDR, 20))
+    got_req0 = struct.unpack("<I", mu.mem_read(tool.REQ_SLOTS_ADDR, 4))[0]
+    hits, last_cmd, switches, active, _, pend, _ = struct.unpack("<IIIBBBB", mu.mem_read(tool.FLASH120_STATE, 16))
+    assert got_t0 == (0x00, *tool.TBL0_PROFILES[exp_tbl_name]), f"{name}: bad TBL0 {got_t0}"
+    assert got_t18 == (0x12, *tool.TBL18_PROFILES[exp_tbl_name]), f"{name}: bad TBL18 {got_t18}"
+    assert got_req0 == exp_req0, f"{name}: req0={got_req0} != {exp_req0}"
+    assert hits == 1 and last_cmd == ui_cmd_val and switches == exp_switches, f"{name}: bad state {(hits, last_cmd, switches, active, pend)}"
+    if exp_pending is not None:
+        assert pend == exp_pending, f"{name}: pending={pend} != {exp_pending}"
+    print(f"  PASS {name:28s}: ui_cmd={ui_cmd_val:#06x} fps={init_live_fps:3d} pend={init_pending}->{pend} -> tbl={exp_tbl_name:6s} req0={got_req0} sw={switches}")
+
+
+run_flash120_case("flash_on_60_to_120",       "STOCK",   60, 0x0106, 1, "EVF120", 2, 1, exp_pending=1)
+run_flash120_case("flash_attach_0x0006",      "STOCK",   60, 0x0006, 1, "EVF120", 2, 1, exp_pending=1)
+run_flash120_case("flash_on_pending_retry",   "EVF120",  60, 0x0106, 1, "EVF120", 2, 1, init_pending=1, exp_pending=1)
+run_flash120_case("flash_on_pending_cleared", "EVF120", 120, 0x0106, 1, "EVF120", 1, 0, init_pending=1, exp_pending=0)
+run_flash120_case("shutter_blackout_no_nudge","EVF120",  60, 0x0106, 1, "EVF120", 1, 0, init_pending=0, exp_pending=0)
+run_flash120_case("flash_off_120_to_60",      "EVF120", 120, 0x0004, 1, "STOCK",  2, 1, exp_pending=1)
+run_flash120_case("flash_off_pending_clear",  "STOCK",   60, 0x0004, 1, "STOCK",  1, 0, init_pending=1, exp_pending=0)
+run_flash120_case("arb_busy_no_nudge",        "STOCK",   60, 0x0106, 1, "EVF120", 1, 0, arb_state_in=2, exp_pending=1)
+run_flash120_case("af_slot18_no_nudge",       "STOCK",   60, 0x0106, 1, "EVF120", 1, 0, req18_in=1, exp_pending=1)
+run_flash120_case("evf_active_no_nudge",      "EVF120", 120, 0x0004, 1, "STOCK",  1, 0, req15_in=1, exp_pending=1)
+run_flash120_case("other_slot7_no_nudge",     "STOCK",   60, 0x0106, 1, "EVF120", 1, 0, other_slot=7, exp_pending=1)
+run_flash120_case("playback_req0_0_guard",    "STOCK",   60, 0x0106, 0, "EVF120", 0, 0, exp_pending=1)
+run_flash120_case("flash_on_dfd120_mode",     "STOCK",   60, 0x0106, 1, "DFD120", 2, 1, dfd120=True, exp_pending=1)
+
 print("\nALL OFFLINE VERIFICATIONS PASSED.")
