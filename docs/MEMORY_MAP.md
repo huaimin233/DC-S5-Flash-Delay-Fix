@@ -35,6 +35,14 @@
 | `0x86805A5E` | `84f8a201` (`strb.w`) | `bl 0x86378400` | `FLASH120` 0 Hz 冷路径三步 `00e0` 无撕裂挂钩（监听热靴状态） |
 | `0x86FAF7F8` (`TBL0`) | `STOCK (60fps)` | `EVF120` 或 `STOCK` | 纯 16-bit 原子改写 `slot 0x00`（LCD 待机） |
 | `0x86FAF8E8` (`TBL18`) | `STOCK (60fps)` | `EVF120 (120fps)` | 纯 16-bit 原子改写 `slot 0x12`（AF / 预快门读出） |
+| `0x86819028` | `2bf015f9` (`bl 0x86844256`) | `bl m_capmode_uiflash` | `MBURST v1.4`：阻止 AF-C 开灯降级为单拍 `0x0100`（非 M 档保留 `r0/r1` 透传原厂） |
+| `0x866A29B4` | `a1f14ffc` (`bl 0x86844256`) | `bl m_capmode_uiflash` | `MBURST v1.4`：跳过连拍启动 `0x866A2904` 闪光限速设置 |
+| `0x866A28F0` | `0ef091ff` (`bl 0x866b1816`) | `bl m_upper_gate` | `MBURST v1.4`：放行上层 `cmd 0x39` 重叠派发，记录 `ts_upper` |
+| `0x867207F4` | `f3f508fc` (`bl 0x86514008`) | `bl m_burst_lv_gate` | `MBURST v1.4`：**AF-S 7 fps 核心解锁**（M 档返回 0，使 `BURST_LV_MODE=2` 走无 LV 高速连拍） |
+| `0x86720C46` | `13f0e3fe` (`bl 0x86734a10`) | `bl m_lv_gate` | `MBURST v1.4`：跳过 `ARB_STATE==0` 完整 LV 重建死等 |
+| `0x867363DE` | `fef717fb` (`bl 0x86734a10`) | `bl m_overlap_skip` | `MBURST v1.4`：跳过重叠帧 State 8 TTL 预闪，直通 `0x866D142E` |
+| `0x866D1B92` | `62f03dff` (`bl 0x86734a10`) | `bl m_seq_skip` | `MBURST v1.4`：跳过首张及 AF-C 非重叠帧 State 8 TTL 预闪 |
+| `0x86710F66` | `5ff0aefc` (`bl 0x867708c6`) | `bl m_arm_hook` | `MBURST v1.4`：曝光前帧帧重臂 `ARM_MAIN_FLASH (+0x232)`、`+0x231` 与 EXIF (`+0x597`) |
 
 ---
 
@@ -47,7 +55,8 @@
 | `0x86378010..0x863780FF` | 240 B | 空闲保留（保持全零） | 回滚/升级时清零 |
 | `0x86378100..0x863783FF` | 768 B | 原厂/历史非零数据区 | **严禁写入** |
 | `0x86378400..0x863784FF` | 256 B | 本项目 `FLASH120` 独立代码洞 | `0x86805A5E` 冷路径挂钩；`FLASH120_STATE @ 0x863784F0` |
-| `0x86378500..0x863786FF` | 512 B | 本项目 `ADAPTIVE v4.5` 专用代码洞 | `ADAPTIVE_STATE @ 0x863786E0`；实机核验 `0x86378500..0x86378FFF` 为全零空闲区 |
+| `0x86378500..0x863786FF` | 512 B | 本项目 `ADAPTIVE v4.5` 专用代码洞 | `ADAPTIVE_STATE @ 0x863786E0`；位于全零空闲区 `0x86378500..0x86378FFF` 内 |
+| `0x86378700..0x863788FF` | 512 B | 本项目 `MBURST v1.4`（修复闪光灯m档连拍降速）专用代码洞 | 代码+字面量 372 B / 384 B，`MBURST_STATE @ 0x86378880`（128 B）；与上述区域零重叠 |
 
 ---
 
@@ -67,6 +76,10 @@
 | `0x866648C6` / `0x866646B4` | 60 Hz 传感器模式仲裁器 | 轮询 `req[0..19] @ 0x08AABA48` 与优先级表 `0x06FAF7A8`；向 `req[0]` 写 `2` 可在不遮 EVF / 不进菜单的情况下由原厂仲裁器在 ~16 ms 内原生重刷 `TBL0` 帧率 |
 | `0x86805A04`（Hook `@ 0x86805A5E`） | 0 Hz 冷路径设置发包函数 | 仅在相机参数/热靴状态变更时触发（空闲 0 Hz）；`0x86805A5E` 位于「闪光灯实时预览」所用 `0x86805A4C` 之后 18 B，零冲突，原指令 `strb.w r0, [r4, #0x1a2]`（`84f8a201`） |
 | `0x866C19E2` | 硬件微秒时钟读取 | `54/32 MHz` 硬件计时器，用于逐帧精确测量毫秒耗时 |
+| `0x8681901A`（Hook `@ 0x86819028`） | `compute_capture_mode()` | 每次按快门计算 `CAP_MODE @ 0x08CD0940`；机械 H 连拍无论开灯关灯均为 `0x0200`，但开灯时会把 AF-C 连拍强行降级为 `0x0100`（单拍） |
+| `0x867207BC`（Hook `@ 0x867207F4`） | 连拍 LV 模式选择（→ `0x86708934`） | 读标志表 `0x0A4B6090[+0x18]` 写入 `BURST_LV_MODE @ 0x08AB1860`（`2` = 无 LV 高速 H 连拍，`1` = 带 LV 5 fps 连拍）；开灯时 `0x867207F4 (bl 0x86514008)` 置 `bit 0` 强锁 `mode=1` |
+| `0x86734A10` | 底层 `is_flash_needed()` 总闸 | 检查 `FLASH_FIRE_RDY != 0 \|\| 0x8651402E() != 0`；在 `0x86720C46`、`0x866D1B92`、`0x867363DE` 控制 LV 重建等待与 State 8 TTL 预闪入口 |
+| `0x86710FA4` / `0x8673C694` | State 9 主闪检查 / 帧尾清理 | `0x86710FA4` 读 `[0x08B441EC+0x232]` (`ARM_MAIN_FLASH`) 触发硬件 X-sync；帧尾 `0x8673C694` 会清零 `+0x232` 与 `+0x231`，故 M 档高速连拍需在 `0x86710F66` 帧帧重臂 |
 
 ---
 
@@ -159,6 +172,12 @@
 - **挂钩点**：`0x86805A5E`（0 Hz 冷路径设置发包函数），使用 **`00e0`（`b +4`）三步 16-bit 分阶段写入**完成安装与卸载，杜绝 32-bit 指令撕裂。
 - **核心逻辑**：先执行被替换原指令 `strb.w r0, [r4, #0x1a2]`；读取 `0x08CC1824 (ui_cmd)` 低字节（`> 4` 切换 `TBL0/TBL18` 为 `EVF120/DFD120`，`<= 4` 恢复 `STOCK 60fps`）；仅在边沿翻转且 **`ARB_STATE == 0`、`req[1..19]` 全零、`req[0] == 1`**（全 19 槽位互斥保护）时置 `req[0] = 2` 触发原厂仲裁器无感重载。
 - **`FLASH120_STATE @ 0x863784F0`（16 B，struct `<IIIBBBB`）**：`hits`、`last_ui_cmd`、`switches`、`active (0=60fps/1=120fps)`、`dfd120`、`pending_nudge`、`rsv`。
+
+### 6.3 `MBURST v1.4` 修复闪光灯m档连拍降速代码洞（`0x86378700..0x863788FF`，512 B）
+
+- **5 重安全守卫 `is_m_ready()`**：同时满足 `enabled != 0`、`FLASH_FIRE_RDY @ 0x08B4441F != 0`、`FLASH_MODE @ 0x08B44417 == 3`（M 档）、`DIAG_HNDL @ 0x08C9AA98 == 0x000C` 且 `FIRE_CFG[+0x18] @ 0x090C4B6C != 0` 时才介入；TTL 或关闪自动 100% 透传原厂。
+- **核心原理**：M 档拍摄无需串口功率包，仅靠 `ARM_MAIN_FLASH (+0x232)` 触发硬件 X-sync；通过 8 处 BL Hook 阻止 AF-C 降级单拍、在 AF-S 下放行 `BURST_LV_MODE @ 0x08AB1860 = 2`（无 LV 高速 H 连拍）、跳过 LV 重建死等与 State 8 TTL 预闪，并在曝光前 `0x86710F66` 帧帧重臂 `+0x232/+0x231/+0x597 = 1`。
+- **`MBURST_STATE @ 0x86378880`（128 B）**：`+0x00 magic_enable (0x4D420401)`、`+0x04..+0x0F` 六组 `u16` 命中计数（`upper/burst_lv/lv/cap/skip/seq`）、`+0x10 arm_hits`、`+0x14 shot_count`、`+0x18..+0x1B` 诊断字节（`who_mask/last_mode/last_rdy/last_arm_before`）、`+0x1C ring_idx`、`+0x20/+0x40/+0x60` 三段 8 槽硬件微秒环形缓冲（`ts_arm`/`ts_upper`/`ts_skip`）。
 
 ---
 

@@ -1,7 +1,9 @@
-"""Windows Tkinter GUI for Panasonic Lumix DC-S5 (FW 2.9) TTL Flash Delay Optimizer.
+"""Windows Tkinter GUI for Panasonic Lumix DC-S5 (FW 2.9) TTL Flash Delay & M-Mode Burst Optimizer.
 
 Features:
-  - Visual overview & one-click flashing of 3 verified modes (ADAPTIVE v4.5 / SAFE-SINGLE / STOCK-OPT) + Stock rollback
+  - Visual overview & one-click flashing of 3 verified TTL modes (ADAPTIVE v4.5 / SAFE-SINGLE / STOCK-OPT) + Stock rollback
+  - Dedicated「修复闪光灯m档连拍降速」(MBURST v1.4): unlocks AF-S mechanical H-burst from 3.55 fps to ~6.66 fps
+    and restores stock-like AF-C burst speed in manual flash M-mode, with 5-condition TTL/OFF pass-through guard
   - Full per-mode parameter controls (FPS policy, 120fps sensor table, pre-flash power,
     min-power clamp bypass, ADAPTIVE v4.5 APEX thresholds, bounce-report toggle/detector & 4-tier powers)
   - Explicit stock/default baseline labels & live modification badges for easy comparison
@@ -446,6 +448,7 @@ class S5TTLApp(tk.Tk):
         self.var_mode = tk.StringVar(value="adaptive")
         self.var_fps_mode = tk.StringVar(value="flash120")
         self.var_dfd120 = tk.BooleanVar(value=False)
+        self.var_m_burst = tk.BooleanVar(value=True)
 
         # Non-adaptive mode parameters
         self.var_use_custom_pf = tk.BooleanVar(value=False)
@@ -749,7 +752,58 @@ class S5TTLApp(tk.Tk):
             fg=FG_DIM,
         ).pack(side="right", padx=8)
 
-        # 3. Mode-Specific Tunable Parameters
+        # 3. 修复闪光灯m档连拍降速 (MBURST v1.4 — independent, coexists with all TTL modes)
+        def _mb_hdr_right(top):
+            self.lbl_mburst_badge = tk.Label(top, text="机身当前: 未读取", font=FONT_SMALL, bg=PANEL, fg=FG_DIM)
+            self.lbl_mburst_badge.pack(side="right")
+
+        _, sec_mb = self._section_card(
+            parent, "3. 修复闪光灯m档连拍降速（MBURST v1.4 · 可与上方 TTL 优化共存）", _mb_hdr_right
+        )
+        mb_card = tk.Frame(sec_mb, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        mb_card.pack(fill="x")
+        mb_r1 = tk.Frame(mb_card, bg=CARD)
+        mb_r1.pack(fill="x", padx=8, pady=(6, 2))
+        self.chk_m_burst = tk.Checkbutton(
+            mb_r1,
+            text="启用「修复闪光灯m档连拍降速」（AF-S 机械 H 连拍 3.55 → ~6.66 fps，AF-C 恢复原厂追焦连拍）",
+            variable=self.var_m_burst,
+            bg=CARD,
+            fg=FG,
+            selectcolor=INPUT_BG,
+            activebackground=CARD,
+            activeforeground=ACCENT,
+            font=FONT_UI_BOLD,
+            cursor="hand2",
+        )
+        self.chk_m_burst.pack(side="left")
+
+        mb_r2 = tk.Frame(mb_card, bg=CARD)
+        mb_r2.pack(fill="x", padx=10, pady=(0, 6))
+        tk.Label(
+            mb_r2,
+            text="仅在外置闪光灯切手动 M 档时介入（5 重安全门禁，TTL / 关闪 100% 透传原厂）；代码洞 0x86378700..8FF，8 处 BL Hook。",
+            font=FONT_SMALL,
+            bg=CARD,
+            fg=FG_DIM,
+            anchor="w",
+            justify="left",
+        ).pack(side="left")
+        self.btn_mburst_only = self._make_btn(
+            mb_r2,
+            "仅单独开启此项",
+            self.on_apply_mburst_only,
+            bg="#1D4E6E",
+            hover=CYAN,
+            fg="#FFFFFF",
+            bold=True,
+            padx=8,
+            pady=2,
+        )
+        self.btn_mburst_only.configure(font=FONT_SMALL)
+        self.btn_mburst_only.pack(side="right", padx=(8, 0))
+
+        # 4. Mode-Specific Tunable Parameters
         def _param_hdr_right(top):
             self.btn_reset_defaults = self._make_btn(
                 top, "恢复本模式默认", self.on_reset_mode_defaults, bg=CARD, hover=CARD_HOVER, padx=8, pady=2
@@ -757,7 +811,7 @@ class S5TTLApp(tk.Tk):
             self.btn_reset_defaults.pack(side="right")
 
         _, self.sec_params = self._section_card(
-            parent, "3. 当前模式可调参数（右侧标注初始/默认值便于对比）", _param_hdr_right
+            parent, "4. 当前模式可调参数（右侧标注初始/默认值便于对比）", _param_hdr_right
         )
         self.param_container = tk.Frame(self.sec_params, bg=PANEL)
         self.param_container.pack(fill="x")
@@ -775,8 +829,8 @@ class S5TTLApp(tk.Tk):
             justify="left",
         ).pack(anchor="w", padx=8, pady=5)
 
-        # 4. Apply & Action Bar
-        _, sec_act = self._section_card(parent, "4. 刷写到机身 RAM（写前校验原字节 · 写后自动回读校验）")
+        # 5. Apply & Action Bar
+        _, sec_act = self._section_card(parent, "5. 刷写到机身 RAM（写前校验原字节 · 写后自动回读校验）")
 
         self.lbl_cli_preview = tk.Label(
             sec_act,
@@ -1541,7 +1595,28 @@ class S5TTLApp(tk.Tk):
         add("ttl_gui.log", "code")
         add("。长时间高频轮询如偶发 USB 服务任务超时（GetLastError=121/31），请拔掉 USB 线并抠电池几秒冷重启恢复。\n", "")
 
-        add("\n五、限制、风险与安全须知\n", "h1")
+        add("\n五、修复闪光灯m档连拍降速（MBURST v1.4）\n", "h1")
+        add("• 核心效果（机械快门 H 连拍，外置闪光灯 M 档，实测神牛 iT32 1/128）：\n", "good")
+        add("  - ", "")
+        add("AF-S 机械 H 连拍", "bold")
+        add("：从原厂 ", "")
+        add("3.55 fps (281.5 ms)", "code")
+        add(" 解锁至 ", "")
+        add("~6.66 fps (150.2 ms)", "good")
+        add("，每一张正常触发硬件 X-sync 引闪、零漏闪/零黑帧。\n", "")
+        add("  - ", "")
+        add("AF-C 机械 H 连拍", "bold")
+        add("：解除原厂将开灯 AF-C 降级为单拍的限制，恢复至与原厂关灯相近的追焦连拍速度。\n", "")
+        add("• 5 重安全门禁（TTL / 关闪 100% 透传原厂）：\n", "bold")
+        add("  仅当外闪就绪、处于手动 M 档（", "")
+        add("FLASH_MODE==3", "code")
+        add("）、主闪句柄与脉冲配置均有效时才介入；切回 TTL 或关闭闪光灯时自动 100% 走原厂逻辑，与 ", "")
+        add("ADAPTIVE v4.5 + flash120", "code")
+        add(" 可同机共存。\n", "")
+        add("• 使用提示：", "warn")
+        add("高速连拍要求闪光灯功率足以跟上连拍回电（如 1/128–1/16）；若大功率回电跟不上，硬件回电自然限速。\n", "")
+
+        add("\n六、限制、风险与安全须知\n", "h1")
         add("• 仅限机型与固件：", "warn")
         add("仅在 ", "")
         add("Panasonic DC-S5 一代（MC801，FW 2.9）", "bold")
@@ -1552,14 +1627,14 @@ class S5TTLApp(tk.Tk):
         add("两者代码洞（", "")
         add("0x86370000..7FFF", "code")
         add(" vs ", "")
-        add("0x86378000 / 8400 / 8500", "code")
+        add("0x86378000 / 8400 / 8500 / 8700", "code")
         add("）及冷路径 Hook 位点（", "")
         add("0x86805A4C", "code")
         add(" vs ", "")
         add("0x86805A5E", "code")
         add("）完全错开，互不冲突。\n", "")
 
-        add("\n六、项目主页与更新发布\n", "h1")
+        add("\n七、项目主页与更新发布\n", "h1")
         add("GitHub 发布页（点击浏览器打开）：", "bold")
         add(GITHUB_URL + "\n", "link")
         add("说明：本工具仅修改相机易失性 RAM，绝不写入 Flash / EEPROM；随时可一键回滚或拔电池恢复原厂。\n", "dim")
@@ -1576,6 +1651,7 @@ class S5TTLApp(tk.Tk):
         for v in (
             self.var_fps_mode,
             self.var_dfd120,
+            self.var_m_burst,
             self.var_use_custom_pf,
             self.var_pf_power,
             self.var_no_min_clamp,
@@ -1644,6 +1720,10 @@ class S5TTLApp(tk.Tk):
             prof = "DFD120" if self.var_dfd120.get() else "EVF120"
             self.lbl_fps_delta.configure(text=f"相对原厂(stock60)已修改 → {fps_mode}/{prof}", fg=ACCENT)
 
+        btn_mb = getattr(self, "btn_mburst_only", None)
+        if btn_mb is not None and btn_mb.winfo_exists():
+            btn_mb.configure(text="仅单独开启此项" if self.var_m_burst.get() else "仅单独关闭此项")
+
         mode = self.var_mode.get()
         if mode == "adaptive":
             checks = [
@@ -1697,7 +1777,12 @@ class S5TTLApp(tk.Tk):
         mode = self.var_mode.get()
         fps_mode = self.var_fps_mode.get()
         dfd120 = self.var_dfd120.get() if fps_mode != "stock60" else False
-        params: dict = {"mode": mode, "fps_mode": fps_mode, "dfd120": dfd120}
+        params: dict = {
+            "mode": mode,
+            "fps_mode": fps_mode,
+            "dfd120": dfd120,
+            "m_burst": bool(self.var_m_burst.get()),
+        }
 
         if mode == "adaptive":
             amb_thresh = int(self.var_amb_thresh.get())
@@ -1749,6 +1834,8 @@ class S5TTLApp(tk.Tk):
         parts = ["python s5_ttl_fast.py apply", f"--mode {p['mode']}", f"--fps-mode {p['fps_mode']}"]
         if p["dfd120"]:
             parts.append("--dfd120")
+        if p.get("m_burst"):
+            parts.append("--m-burst")
         if p["mode"] == "adaptive":
             if p["amb_thresh"] != core.DEFAULT_AMB_THRESH:
                 parts.append(f"--amb-thresh {p['amb_thresh']}")
@@ -1800,7 +1887,7 @@ class S5TTLApp(tk.Tk):
     def _set_busy(self, busy: bool, op_name: str = ""):
         self._busy = busy
         state = "disabled" if busy else "normal"
-        for btn in (self.btn_apply, self.btn_refresh, self.btn_rollback_top, self.btn_rollback_bottom, self.btn_sync_from_cam):
+        for btn in (self.btn_apply, self.btn_refresh, self.btn_rollback_top, self.btn_rollback_bottom, self.btn_sync_from_cam, self.btn_mburst_only):
             btn.configure(state=state)
         b_det = getattr(self, "btn_detect_bounce", None)
         if b_det is not None and b_det.winfo_exists():
@@ -1988,6 +2075,7 @@ class S5TTLApp(tk.Tk):
                 pf_high=params.get("pf_high", core.DEFAULT_ADAPTIVE_PF_HIGH),
                 pf_fallback=params.get("pf_fallback", core.DEFAULT_ADAPTIVE_PF_FALLBACK),
                 bounce_report=params.get("bounce_report", True),
+                m_burst=params.get("m_burst", False),
                 log_fn=logs.append,
             )
             snap = core.read_status_snapshot(svc)
@@ -1995,6 +2083,22 @@ class S5TTLApp(tk.Tk):
 
         self._last_silent = False
         self.cam.run_action_async("刷写补丁", _do)
+
+    def on_apply_mburst_only(self):
+        if self._busy:
+            return
+        enable = bool(self.var_m_burst.get())
+        action_txt = "开启" if enable else "关闭"
+        self._log(f">>> 单独{action_txt}「修复闪光灯m档连拍降速」(MBURST v1.4，不改动当前 TTL/帧率配置)...")
+
+        def _do(svc):
+            logs: list[str] = []
+            core.cmd_mburst(svc, enable=enable, log_fn=logs.append)
+            snap = core.read_status_snapshot(svc)
+            return {"logs": logs, "snap": snap, "enable": enable}
+
+        self._last_silent = False
+        self.cam.run_action_async("M档连拍修复", _do)
 
     def on_rollback(self):
         if self._busy:
@@ -2089,6 +2193,9 @@ class S5TTLApp(tk.Tk):
                         if p["fps_mode"] == "always120" and res["snap"]["liveview"]["live_fps"] != 120:
                             tip = "\n提示：当前 live_fps 尚未切到 120，请轻遮一次 EVF 或进出一次 MENU 激活。"
                         self._log(f"✔ 刷写完成：{res['snap']['mode_info']['summary']}{tip}")
+                    elif name == "M档连拍修复":
+                        act_s = "已开启" if res.get("enable") else "已关闭"
+                        self._log(f"✔ 「修复闪光灯m档连拍降速」{act_s}：{res['snap']['mode_info']['summary']}")
                     elif name == "回滚原厂":
                         self._log("✔ 已全部恢复原厂 STOCK 状态。")
                     elif name == "检测跳闪":
@@ -2134,7 +2241,7 @@ class S5TTLApp(tk.Tk):
                     _, rc, out, err = ev
                     self.btn_verify.configure(state="normal")
                     if rc == 0:
-                        self._log("✔ 离线仿真自检全部通过 (Capstone + Unicorn 全分支含 out=6 / Sv-Av / flash120)！")
+                        self._log("✔ 离线仿真自检全部通过 (Capstone + Unicorn 全分支含 out=6 / Sv-Av-Dv / flash120 / MBURST v1.4)！")
                         messagebox.showinfo("离线仿真自检通过", "verify_sim.py 全部测试通过！\n（详细输出已写入日志标签页）", parent=self)
                     else:
                         self._log(f"✖ 离线仿真自检失败 (rc={rc}):\n{err or out}")
@@ -2212,11 +2319,31 @@ class S5TTLApp(tk.Tk):
         cam = snap["camera"]
 
         short_mode = mi["mode_id"].upper()
+        mb = snap.get("mburst")
+        mb_active = bool(mb and mb.get("active"))
+        mb_pill = " + M连拍" if mb_active else ""
         self.lbl_conn.configure(
-            text=f"● 已连接 · {short_mode} / {mi['fps_mode']} · {lv['live_fps']}fps",
+            text=f"● 已连接 · {short_mode} / {mi['fps_mode']}{mb_pill} · {lv['live_fps']}fps",
             bg="#173828",
             fg=GREEN,
         )
+
+        # Update MBURST live status badge
+        if mb is not None:
+            st = mb.get("state")
+            if mb_active:
+                fps_txt = f" · 最近连拍 {st['avg_fps']:.2f} fps ({st['avg_ms']:.1f}ms)" if (st and st.get("avg_fps")) else ""
+                self.lbl_mburst_badge.configure(
+                    text=f"● 机身当前已启用 ({mb['hooked_count']}/{mb['total_hooks']}){fps_txt}",
+                    fg=GREEN,
+                )
+            elif mb["hooked_count"] > 0 or mb["cave_tag"] != "ZERO":
+                self.lbl_mburst_badge.configure(
+                    text=f"▲ 机身部分/旧版 ({mb['cave_tag']}, {mb['hooked_count']}/{mb['total_hooks']})",
+                    fg=ACCENT,
+                )
+            else:
+                self.lbl_mburst_badge.configure(text="机身当前: 原厂未启用 (STOCK)", fg=FG_DIM)
 
         # Render structured status text
         lines = []
@@ -2228,26 +2355,30 @@ class S5TTLApp(tk.Tk):
         self._refresh_mode_cards()
 
         # Sync UI form with live camera state if requested
-        if sync_ui and mi["mode_id"] in MODE_BY_ID:
-            self.var_mode.set(mi["mode_id"])
-            self.var_fps_mode.set(mi["fps_mode"])
-            self.var_dfd120.set(mi["dfd120"])
-            if mi["mode_id"] == "adaptive" and snap["adaptive"] is not None:
-                ad = snap["adaptive"]
-                self.var_amb_thresh.set(ad["amb_thresh"])
-                self.var_bright_min.set(ad["bright_min"])
-                self.var_pf_low.set(ad["pf_low"])
-                self.var_pf_mid.set(ad["pf_mid"])
-                self.var_pf_high.set(ad["pf_high"])
-                self.var_pf_fallback.set(ad["pf_fallback"])
-                self.var_bounce_report.set(bool(ad.get("bounce_report", True)))
+        if sync_ui:
+            self.var_m_burst.set(mb_active)
+            if mi["mode_id"] in MODE_BY_ID:
+                self.var_mode.set(mi["mode_id"])
+                self.var_fps_mode.set(mi["fps_mode"])
+                self.var_dfd120.set(mi["dfd120"])
+                if mi["mode_id"] == "adaptive" and snap["adaptive"] is not None:
+                    ad = snap["adaptive"]
+                    self.var_amb_thresh.set(ad["amb_thresh"])
+                    self.var_bright_min.set(ad["bright_min"])
+                    self.var_pf_low.set(ad["pf_low"])
+                    self.var_pf_mid.set(ad["pf_mid"])
+                    self.var_pf_high.set(ad["pf_high"])
+                    self.var_pf_fallback.set(ad["pf_fallback"])
+                    self.var_bounce_report.set(bool(ad.get("bounce_report", True)))
+                else:
+                    self.var_use_custom_pf.set(bool(mi["pf_custom"]))
+                    if mi["pf_power"] is not None:
+                        self.var_pf_power.set(mi["pf_power"])
+                    self.var_no_min_clamp.set(bool(mi["no_min_clamp"]))
+                self._refresh_mode_cards()
+                self._rebuild_param_panel()
             else:
-                self.var_use_custom_pf.set(bool(mi["pf_custom"]))
-                if mi["pf_power"] is not None:
-                    self.var_pf_power.set(mi["pf_power"])
-                self.var_no_min_clamp.set(bool(mi["no_min_clamp"]))
-            self._refresh_mode_cards()
-            self._rebuild_param_panel()
+                self._update_param_indicators()
             self._update_cli_preview()
             if not self._first_sync_done:
                 self._first_sync_done = True
@@ -2265,6 +2396,9 @@ class S5TTLApp(tk.Tk):
         self.tree_diff.insert("", "end", values=(f"CAVE {core.CAVE:#x}", "256B 全零", "--", "未读取", "0x86378000..FF 代码洞"))
         self.tree_diff.insert("", "end", values=("TBL0 (slot 0)", "STOCK 60fps", "--", "未读取", "LCD 待机帧率表 0x86FAF7F8"))
         self.tree_diff.insert("", "end", values=("TBL18 (slot 18)", "STOCK 60fps", "--", "未读取", "AF/预快门帧率表 0x86FAF8E8"))
+        self.tree_diff.insert("", "end", values=(f"MBURST {core.MBURST_CAVE:#x}", "512B 全零", "--", "未读取", "修复闪光灯m档连拍降速代码洞 0x86378700..8FF"))
+        for addr, orig, _, desc in core.MBURST_HOOK_SPECS:
+            self.tree_diff.insert("", "end", values=(f"{addr:#010x}", orig.hex(), "--", "未读取", desc))
 
     def _populate_diff_table(self, snap: dict):
         for iid in self.tree_diff.get_children():
@@ -2311,6 +2445,27 @@ class S5TTLApp(tk.Tk):
                     f"flash120 冷路径 Hook (cave={f120['cave_tag']})",
                 ),
             )
+        mb = snap.get("mburst")
+        if mb is not None:
+            mb_tag = mb["cave_tag"]
+            self.tree_diff.insert(
+                "",
+                "end",
+                values=(
+                    f"MBURST {core.MBURST_CAVE:#x}",
+                    "ZERO (512B)",
+                    mb_tag,
+                    "已启用" if mb["active"] else ("原厂" if mb_tag == "ZERO" else mb_tag),
+                    "修复闪光灯m档连拍降速代码洞 0x86378700..8FF",
+                ),
+            )
+            for h in mb["hooks"]:
+                hst = "原厂" if h["got"] == h["orig"] else h["tag"]
+                self.tree_diff.insert(
+                    "",
+                    "end",
+                    values=(f"{h['addr']:#010x}", h["orig"].hex(), h["got"].hex(), hst, h["desc"]),
+                )
 
     def _handle_probe_shot(self, shot: dict):
         ms = shot["latency_ms"]

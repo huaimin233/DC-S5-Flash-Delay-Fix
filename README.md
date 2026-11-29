@@ -1,7 +1,9 @@
-# Panasonic Lumix DC-S5 (FW 2.9) TTL 闪光灯快门延迟修复
+# Panasonic Lumix DC-S5 (FW 2.9) TTL 闪光灯快门延迟 & M 档连拍修复
 
 
-优化 **Panasonic Lumix DC-S5 一代（MC801，固件 2.9）** 外接 TTL 闪光灯时的快门延迟，将常规 TTL 预闪测光耗时从原厂 **~165–185 ms** 压降至 **`19–35 ms`**，并支持插灯自动 120 fps / 拔灯自动 60 fps（拔掉 USB 脱机生效）。
+针对 **Panasonic Lumix DC-S5 一代（MC801，固件 2.9）** 外接闪光灯的两大痛点提供易失性 RAM 热补丁：
+1. **TTL 快门延迟优化**：将常规 TTL 预闪测光耗时从原厂 **~165–185 ms** 压降至 **`19–35 ms`**，并支持插灯自动 120 fps / 拔灯自动 60 fps（拔掉 USB 脱机生效）。
+2. **修复闪光灯m档连拍降速（`MBURST v1.4`）**：解除原厂外闪 M 档机械快门 H 连拍限速，**AF-S 从原厂 3.55 fps (281.5 ms) 提升至 ~6.66 fps (150.2 ms)**（实测 85 张连拍 100% 正常引闪、零黑帧/零漏闪），**AF-C 恢复至与原厂关灯相近的追焦连拍速度**；切回 TTL 或关灯自动 100% 透传原厂，可与 TTL 优化同机共存。
 
 > **安全声明**：本工具仅修改相机**易失性 RAM**，绝不写入机身 Flash / EEPROM。每次刷写均自动校验原厂字节并回读验证；随时可一键回滚或拔电池彻底断电，100% 恢复原厂固件。
 
@@ -30,25 +32,33 @@
 直接双击 **`启动TTL延迟优化工具.bat`**（或在终端运行 `python s5_ttl_gui.py`）：
 1. 模式选择 **`ADAPTIVE v4.5`**（默认推荐）；
 2. 帧率策略选择 **`flash120`**（插灯自动 120 fps，关灯/拔灯自动回 60 fps）；
-3. 首次搭配新闪光灯时，可点 **「🔍 检测是否支持跳闪」**，8 秒内扳动灯头自动勾选或切换兼容模式；
-4. 点击 **「⚡ 立即刷写到机身 RAM」**，提示刷写完成后**直接拔掉 USB 线即可正常拍摄**。
+3. 勾选 **「修复闪光灯m档连拍降速」**（默认已勾选，可随主按钮一并刷入，也可点击分区内「仅单独开启/关闭此项」独立开关）；
+4. 首次搭配新闪光灯时，可点 **「🔍 检测是否支持跳闪」**，8 秒内扳动灯头自动勾选或切换兼容模式；
+5. 点击 **「⚡ 立即刷写到机身 RAM」**，提示刷写完成后**直接拔掉 USB 线即可正常拍摄**。
 
 ### 3. 命令行用法（可选）
 ```powershell
-# 查看机身当前状态、帧率策略与上一张测光数据
+# 查看机身当前状态、帧率策略、M 档连拍状态与上一张测光数据
 python s5_ttl_fast.py status
 
-# 推荐配置：ADAPTIVE v4.5 + flash120
-python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120
+# 推荐配置：ADAPTIVE v4.5 + flash120 + 修复闪光灯m档连拍降速
+python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120 --m-burst
+
+# 仅单独开启/关闭「修复闪光灯m档连拍降速」（不改动当前 TTL / 帧率配置）
+python s5_ttl_fast.py mburst-on
+python s5_ttl_fast.py mburst-off
+
+# 保持 TTL 原厂，仅启用修复闪光灯m档连拍降速
+python s5_ttl_fast.py apply --mode stock --fps-mode stock60 --m-burst
 
 # 不支持跳闪汇报的老副厂灯 / 离机引闪器兼容模式
-python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120 --no-bounce-report
+python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120 --no-bounce-report --m-burst
 
 # 稳妥单预闪 / 原厂双闪提速
 python s5_ttl_fast.py apply --mode safe-single --fps-mode flash120
 python s5_ttl_fast.py apply --mode stock-opt --fps-mode flash120
 
-# 一键回滚恢复原厂
+# 一键回滚恢复全原厂（含 TTL + flash120 + M 档连拍）
 python s5_ttl_fast.py rollback
 ```
 
@@ -71,7 +81,12 @@ python s5_ttl_fast.py rollback
 - **`eco120`**：待机 60 fps，仅 AF 活跃时临时升 120 fps（AF-S 合焦停稳或直接抢拍可能回 60 fps）。
 - **`stock60`**：保持原厂 60 fps（单预闪约 70–120 ms）。
 
-### 3. 辅助功能
+### 3. 修复闪光灯m档连拍降速（`--m-burst` / `MBURST v1.4`）
+- **AF-S 机械快门 H 连拍**：从原厂 **3.55 fps (281.5 ms)** 解锁至 **`~6.66 fps (150.2 ms)`**（实测神牛 iT32 1/128 功率连续 85 张 100% 正常引闪，零黑帧/零漏闪/零帘幕遮挡）。
+- **AF-C 机械快门 H 连拍**：解除原厂开灯降级为单拍（2.77 fps）的限制，恢复至与原厂关灯相近的追焦连拍速度（~5 fps）。
+- **5 重硬件安全门禁**：仅在外置闪光灯处于手动 M 档且硬件击发就绪时介入；切回 TTL 或关灯自动 100% 透传原厂，与 `ADAPTIVE v4.5`、`flash120` 及「闪光灯实时预览」零冲突共存。
+
+### 4. 辅助功能
 - **跳闪状态一键检测**：GUI 内置 8 秒引导检测，自动识别闪光灯是否向机身汇报跳闪状态；不支持跳闪汇报的老副厂灯或离机引闪器可取消勾选切入兼容模式。
 - **实拍闪光灯延迟探测仪**：连机拍照时可实时测出每张 TTL 延迟（ms）、档位与测光数据，滚动保存最近 1000 行日志至 `ttl_gui.log`。
 
@@ -93,7 +108,9 @@ python s5_ttl_fast.py rollback
    无触点手动头无法提供对焦距离（程序会自动按中性基准处理防误判）。使用手动头进行 `< 0.4 m` 极近距直闪时，请注意首张曝光，必要时调低高风险档功率或改用 `SAFE-SINGLE`。
 7. **帧率功耗与传感器表项**
    日常建议选 `flash120` + 默认 `EVF120`；勾选 `DFD120` 仅作对比测试，部分场景取景画质或预览增益可能异常。
-8. **仅支持 Windows 与免责声明**
+8. **M 档高速连拍的回电能力限制**
+   「修复闪光灯m档连拍降速」解除了机身软件层的连拍限速，但实际能否稳定跑满 ~6.66 fps 仍取决于闪光灯在当前输出功率下的回电速度（如 1/128–1/16）；若大功率输出回电跟不上，硬件回电状态会自然限速。
+9. **仅支持 Windows 与免责声明**
    上位机工具依赖 Windows WinUSB 接口，不支持 macOS / Linux。重要商业拍摄前请提前实拍验证，或使用 `SAFE-SINGLE` / `STOCK-OPT` / 原厂固件。
 
 ---

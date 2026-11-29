@@ -9,10 +9,13 @@ from unicorn.arm_const import (
     UC_ARM_REG_PC,
     UC_ARM_REG_R0,
     UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
     UC_ARM_REG_R4,
     UC_ARM_REG_R5,
     UC_ARM_REG_R6,
     UC_ARM_REG_R7,
+    UC_ARM_REG_R8,
     UC_ARM_REG_R9,
     UC_ARM_REG_R10,
     UC_ARM_REG_R11,
@@ -127,6 +130,9 @@ def run_entry_case(mode, pf_power, exp_pf1, exp_single, exp_buf120, exp_skip_ae,
 run_entry_case("stock-opt",   None, 150, 0, 1, False, "NONE")
 run_entry_case("safe-single", None, 280, 1, 1, False, "STUB")
 run_entry_case("safe-single", 135,  135, 1, 1, False, "STUB")
+pmap_stock, cave_stock = tool.build_mode_patches("stock")
+assert cave_stock == "NONE" and all(pmap_stock[a] == o for a, o, _, _ in tool.PATCH_SPECS)
+print("  PASS stock                       : pure stock bytes verified, cave=NONE")
 ins_merge = list(md.disasm(bytes.fromhex("07e0"), 0x864C98F6))
 assert len(ins_merge) == 1 and ins_merge[0].mnemonic == "b" and ins_merge[0].op_str == "#0x864c9908"
 print(f"  PASS out3->out4 merge (0x864C98F6): {ins_merge[0].mnemonic} {ins_merge[0].op_str}")
@@ -452,5 +458,196 @@ run_flash120_case("evf_active_no_nudge",      "EVF120", 120, 0x0004, 1, "STOCK",
 run_flash120_case("other_slot7_no_nudge",     "STOCK",   60, 0x0106, 1, "EVF120", 1, 0, other_slot=7, exp_pending=1)
 run_flash120_case("playback_req0_0_guard",    "STOCK",   60, 0x0106, 0, "EVF120", 0, 0, exp_pending=1)
 run_flash120_case("flash_on_dfd120_mode",     "STOCK",   60, 0x0106, 1, "DFD120", 2, 1, dfd120=True, exp_pending=1)
+
+print("\n=== 7. CAPSTONE + UNICORN VERIFICATION: MBURST v1.4 (修复闪光灯m档连拍降速) ===")
+# 7a. Verify zero address overlap across all caves and forbidden stock regions
+caves = [
+    ("LIVE_PREVIEW", 0x86370000, 0x86378000),
+    ("STUB",         tool.CAVE, tool.CAVE + tool.CAVE_SIZE),
+    ("STOCK_NONZERO",0x86378100, 0x86378400),
+    ("FLASH120",     tool.FLASH120_CAVE, tool.FLASH120_CAVE + tool.FLASH120_CAVE_SIZE),
+    ("ADAPTIVE",     tool.ADAPTIVE_CAVE, tool.ADAPTIVE_CAVE + tool.ADAPTIVE_CAVE_SIZE),
+    ("MBURST",       tool.MBURST_CAVE, tool.MBURST_CAVE + tool.MBURST_CAVE_SIZE),
+]
+for i in range(len(caves)):
+    for j in range(i + 1, len(caves)):
+        n1, s1, e1 = caves[i]
+        n2, s2, e2 = caves[j]
+        assert e1 <= s2 or e2 <= s1, f"Cave overlap: {n1}({s1:#x}..{e1:#x}) vs {n2}({s2:#x}..{e2:#x})"
+print("  OK all code caves strictly disjoint (zero conflict with live-preview / stock / TTL / FLASH120).")
+
+# 7b. Verify cave size, classification, and all 8 hook BL encodings (stock & patched)
+mb_cave, mb_syms = tool.build_mburst_cave(enabled=1)
+mb_patches = tool.build_mburst_hook_patches(mb_syms)
+assert len(mb_cave) == tool.MBURST_CAVE_SIZE
+assert tool.classify_mburst_cave(mb_cave) == "MBURST_V14"
+assert tool.classify_mburst_cave(bytes(tool.MBURST_CAVE_SIZE)) == "ZERO"
+assert tool.classify_mburst_cave(b"\xAA" * tool.MBURST_CAVE_SIZE) == "OTHER"
+exp_stock_targets = {
+    0x86819028: tool.MBURST_FN_GET_UIFLASH,
+    0x866A29B4: tool.MBURST_FN_GET_UIFLASH,
+    0x866A28F0: tool.MBURST_FN_EN_A_GATE,
+    0x867207F4: tool.MBURST_FN_FLASH_LV_CHK,
+    0x86720C46: tool.MBURST_FN_IS_FLASH_NEED,
+    0x867363DE: tool.MBURST_FN_IS_FLASH_NEED,
+    0x866D1B92: tool.MBURST_FN_IS_FLASH_NEED,
+    0x86710F66: tool.MBURST_FN_PRE_ARM_HOOKED,
+}
+print(f"  OK MBURST v1.4 code+lits = {tool.MBURST_CODE_LEN}B / {tool.MBURST_STATE_ADDR - tool.MBURST_CAVE}B")
+for addr, stock, sym, _desc in tool.MBURST_HOOK_SPECS:
+    assert tool.decode_thumb_bl_target(addr, stock) == exp_stock_targets[addr], f"Stock BL mismatch @{addr:#x}"
+    pb = mb_patches[addr]
+    assert tool.decode_thumb_bl_target(addr, pb) == mb_syms[sym], f"Patch BL mismatch @{addr:#x}"
+    assert tool.is_valid_mburst_hook_bytes(addr, stock, stock)
+    assert tool.is_valid_mburst_hook_bytes(addr, pb, stock)
+    assert not tool.is_valid_mburst_hook_bytes(addr, bytes.fromhex("deadbeef"), stock)
+    ins = list(md.disasm(pb, addr))
+    assert len(ins) == 1 and ins[0].mnemonic == "bl"
+    print(f"  OK {addr:#010x}: {stock.hex()} -> {pb.hex()} ({ins[0].mnemonic} {ins[0].op_str} ; {sym})")
+
+
+def run_mburst_case(
+    name, entry, *, enabled=1, rdy=1, mode=3, diag_h=0x000C, pulse=0x4E20,
+    who_mask=0, arm_before=0, ring_idx=0, timer_val=0x12345678, stock_ret=6,
+    in_r0=0x12, in_r1=0x08CC0DA0,
+):
+    mu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+    for base in (
+        0x86378000, 0x86514000, 0x866B1000, 0x866C1000, 0x86734000, 0x86770000, 0x86844000,
+        0x08B44000, 0x08C9A000, 0x090C4000, 0x20000000,
+    ):
+        mu.mem_map(base, 0x2000)
+
+    c, _ = tool.build_mburst_cave(enabled=enabled)
+    mu.mem_write(tool.MBURST_CAVE, c)
+    mu.mem_write(tool.MBURST_STATE_ADDR + 0x18, bytes([who_mask]))
+    mu.mem_write(tool.MBURST_STATE_ADDR + 0x1C, struct.pack("<I", ring_idx))
+
+    # Mock stock target functions (FN_GET_UIFLASH also records received r0, r1 @ 0x20000200)
+    uiflash_stub = (
+        tool._ldr_pc16(tool.MBURST_FN_GET_UIFLASH, 2, tool.MBURST_FN_GET_UIFLASH + 10)
+        + struct.pack("<HH", 0x6010, 0x6051)
+        + struct.pack("<HH", 0x2000 | (stock_ret & 0xFF), 0x4770)
+        + struct.pack("<I", 0x20000200)
+    )
+    mu.mem_write(tool.MBURST_FN_GET_UIFLASH, uiflash_stub)
+    stub_ret = struct.pack("<HH", 0x2000 | (stock_ret & 0xFF), 0x4770)
+    mu.mem_write(tool.MBURST_FN_EN_A_GATE, stub_ret)
+    mu.mem_write(tool.MBURST_FN_FLASH_LV_CHK, stub_ret)
+    mu.mem_write(tool.MBURST_FN_IS_FLASH_NEED, stub_ret)
+    mu.mem_write(tool.MBURST_FN_PRE_ARM_HOOKED, stub_ret)
+
+    lo, hi = timer_val & 0xFFFF, (timer_val >> 16) & 0xFFFF
+    def _movt_r0(imm16):
+        i = (imm16 >> 11) & 1
+        imm4 = (imm16 >> 12) & 0xF
+        imm3 = (imm16 >> 8) & 7
+        imm8 = imm16 & 0xFF
+        return struct.pack("<HH", 0xF2C0 | (i << 10) | imm4, (imm3 << 12) | imm8)
+    mu.mem_write(tool.MBURST_FN_HW_TIMER, tool.movw_r0(lo) + _movt_r0(hi) + struct.pack("<H", 0x4770))
+
+    mu.mem_write(tool.MBURST_FL_BASE + 0x233, bytes([rdy]))
+    mu.mem_write(tool.MBURST_FL_BASE + 0x22B, bytes([mode]))
+    mu.mem_write(tool.MBURST_FL_BASE + 0x232, bytes([arm_before]))
+    mu.mem_write(tool.MBURST_FL_BASE + 0x231, bytes([0]))
+    mu.mem_write(tool.MBURST_FL_BASE + 0x597, bytes([0]))
+    mu.mem_write(tool.MBURST_DIAG_HNDL, struct.pack("<H", diag_h))
+    mu.mem_write(tool.MBURST_FIRE_CFG + 0x18, struct.pack("<I", pulse))
+
+    sentinels = {
+        UC_ARM_REG_R4: 0x44444444, UC_ARM_REG_R5: 0x55555555,
+        UC_ARM_REG_R6: 0x66666666, UC_ARM_REG_R7: 0x77777777,
+        UC_ARM_REG_R8: 0x88888888, UC_ARM_REG_R9: 0x99999999,
+        UC_ARM_REG_R10: 0xAAAAAAAA, UC_ARM_REG_R11: 0xBBBBBBBB,
+    }
+    for reg, val in sentinels.items():
+        mu.reg_write(reg, val)
+    mu.reg_write(UC_ARM_REG_R0, in_r0)
+    mu.reg_write(UC_ARM_REG_R1, in_r1)
+    mu.reg_write(UC_ARM_REG_R2, 0x22222222)
+    mu.reg_write(UC_ARM_REG_R3, 0x33333333)
+    mu.reg_write(UC_ARM_REG_SP, 0x20001800)
+    STOP = 0x20000100
+    mu.reg_write(UC_ARM_REG_LR, STOP | 1)
+    mu.emu_start(entry | 1, STOP)
+
+    for reg, val in sentinels.items():
+        assert mu.reg_read(reg) == val, f"{name}: callee-saved reg clobbered!"
+    assert mu.reg_read(UC_ARM_REG_SP) == 0x20001800, f"{name}: SP unbalanced!"
+
+    st = mu.mem_read(tool.MBURST_STATE_ADDR, 0x80)
+    return {
+        "r0": mu.reg_read(UC_ARM_REG_R0),
+        "arg_chk": struct.unpack("<II", mu.mem_read(0x20000200, 8)),
+        "upper_hits": struct.unpack_from("<H", st, 4)[0],
+        "blv_hits": struct.unpack_from("<H", st, 6)[0],
+        "lv_hits": struct.unpack_from("<H", st, 8)[0],
+        "cap_hits": struct.unpack_from("<H", st, 0x0A)[0],
+        "skip_hits": struct.unpack_from("<H", st, 0x0C)[0],
+        "seq_hits": struct.unpack_from("<H", st, 0x0E)[0],
+        "arm_hits": struct.unpack_from("<I", st, 0x10)[0],
+        "shot_count": struct.unpack_from("<I", st, 0x14)[0],
+        "who_mask": st[0x18],
+        "ring_idx": struct.unpack_from("<I", st, 0x1C)[0],
+        "ts_arm": struct.unpack_from("<8I", st, 0x20),
+        "ts_upper": struct.unpack_from("<8I", st, 0x40),
+        "ts_skip": struct.unpack_from("<8I", st, 0x60),
+        "arm_after": mu.mem_read(tool.MBURST_FL_BASE + 0x232, 1)[0],
+        "done_after": mu.mem_read(tool.MBURST_FL_BASE + 0x231, 1)[0],
+        "exif_after": mu.mem_read(tool.MBURST_FL_BASE + 0x597, 1)[0],
+    }
+
+
+r = run_mburst_case("cap_ready", mb_syms["m_capmode_uiflash"], in_r0=0x12, in_r1=0x08CC0DA0)
+assert r["r0"] == 5 and r["cap_hits"] == 1
+r = run_mburst_case("cap_ttl_passthrough", mb_syms["m_capmode_uiflash"], mode=0, stock_ret=6, in_r0=0x12, in_r1=0x08CC0DA0)
+assert r["r0"] == 6 and r["cap_hits"] == 0 and r["arg_chk"] == (0x12, 0x08CC0DA0)
+r = run_mburst_case("cap_off_passthrough", mb_syms["m_capmode_uiflash"], rdy=0, stock_ret=5, in_r0=0x12, in_r1=0x08CC0DA0)
+assert r["r0"] == 5 and r["cap_hits"] == 0 and r["arg_chk"] == (0x12, 0x08CC0DA0)
+r = run_mburst_case("cap_disabled_guard", mb_syms["m_capmode_uiflash"], enabled=0, stock_ret=6)
+assert r["r0"] == 6 and r["cap_hits"] == 0
+r = run_mburst_case("cap_bad_diag_guard", mb_syms["m_capmode_uiflash"], diag_h=0x0000, stock_ret=6)
+assert r["r0"] == 6 and r["cap_hits"] == 0
+r = run_mburst_case("cap_zero_pulse_guard", mb_syms["m_capmode_uiflash"], pulse=0, stock_ret=6)
+assert r["r0"] == 6 and r["cap_hits"] == 0
+
+r = run_mburst_case("blv_ready_unlock_mode2", mb_syms["m_burst_lv_gate"], stock_ret=1)
+assert r["r0"] == 0 and r["blv_hits"] == 1
+r = run_mburst_case("blv_ttl_passthrough", mb_syms["m_burst_lv_gate"], mode=0, stock_ret=1)
+assert r["r0"] == 1 and r["blv_hits"] == 0
+r = run_mburst_case("blv_off_passthrough", mb_syms["m_burst_lv_gate"], rdy=0, stock_ret=0)
+assert r["r0"] == 0 and r["blv_hits"] == 0
+
+r = run_mburst_case("upper_ready", mb_syms["m_upper_gate"], ring_idx=3, timer_val=0xAAAABBBB)
+assert r["r0"] == 0 and r["upper_hits"] == 1 and r["ts_upper"][3] == 0xAAAABBBB
+r = run_mburst_case("upper_off_passthrough", mb_syms["m_upper_gate"], rdy=0, stock_ret=0, ring_idx=4, timer_val=0x11223344)
+assert r["r0"] == 0 and r["upper_hits"] == 0 and r["ts_upper"][4] == 0x11223344
+
+r = run_mburst_case("lv_ready", mb_syms["m_lv_gate"], stock_ret=1)
+assert r["r0"] == 0 and r["lv_hits"] == 1
+r = run_mburst_case("lv_ttl_passthrough", mb_syms["m_lv_gate"], mode=0, stock_ret=1)
+assert r["r0"] == 1 and r["lv_hits"] == 0
+
+r = run_mburst_case("seq_ready", mb_syms["m_seq_skip"], ring_idx=2, timer_val=0x11112222)
+assert r["r0"] == 0 and r["seq_hits"] == 1 and r["ts_skip"][2] == 0x11112222
+r = run_mburst_case("seq_ttl_passthrough", mb_syms["m_seq_skip"], mode=0, stock_ret=1)
+assert r["r0"] == 1 and r["seq_hits"] == 0
+
+r = run_mburst_case("skip_ready_actorB", mb_syms["m_overlap_skip"], ring_idx=3, in_r0=1, timer_val=0xCCCCDDDD)
+assert r["r0"] == 0 and r["skip_hits"] == 1 and r["ts_skip"][3] == 0xCCCCDDDD and r["who_mask"] == (1 << 3)
+r = run_mburst_case("skip_off_actorA", mb_syms["m_overlap_skip"], rdy=0, stock_ret=0, ring_idx=3, who_mask=0xFF, in_r0=0, timer_val=0x55667788)
+assert r["r0"] == 0 and r["skip_hits"] == 0 and r["ts_skip"][3] == 0x55667788 and r["who_mask"] == (0xFF & ~(1 << 3))
+
+r = run_mburst_case("arm_ready_rearm", mb_syms["m_arm_hook"], ring_idx=3, arm_before=0, timer_val=0xEEEEFFFF)
+assert (
+    r["arm_hits"] == 1 and r["shot_count"] == 1
+    and r["arm_after"] == 1 and r["done_after"] == 1 and r["exif_after"] == 1
+    and r["ring_idx"] == 4 and r["ts_arm"][3] == 0xEEEEFFFF
+)
+r = run_mburst_case("arm_ttl_no_override", mb_syms["m_arm_hook"], mode=0, arm_before=0, ring_idx=3)
+assert r["arm_hits"] == 0 and r["shot_count"] == 1 and r["arm_after"] == 0 and r["done_after"] == 0 and r["exif_after"] == 0 and r["ring_idx"] == 4
+r = run_mburst_case("arm_off_no_override", mb_syms["m_arm_hook"], rdy=0, arm_before=0, ring_idx=3)
+assert r["arm_hits"] == 0 and r["arm_after"] == 0 and r["exif_after"] == 0
+print("  PASS all 20 MBURST v1.4 Unicorn cases (8 hooks, 5-guard pass-through, register/SP safety).")
 
 print("\nALL OFFLINE VERIFICATIONS PASSED.")

@@ -14,10 +14,12 @@ Removes redundant TTL pre-flash latency on DC-S5 (MC801, FW 2.9):
   - --amb-thresh N     (adaptive mode bright-zone threshold, default 38000)
   - --bright-min N     (adaptive mode bright-zone count threshold, default 6)
   - --no-bounce-report (adaptive compat mode: ignore bounce bit & D, Dv=0)
+  - --m-burst          (修复闪光灯M档连拍降速: MBURST v1.4, AF-S 3.55->~6.66fps,
+                        AF-C stock-like speed; TTL/OFF 100% pass-through)
 
 Coexists safely with the Live-View Preview patch (uses code caves 0x86378000..0x8637800F,
-0x86378400..0x863784FF, and 0x86378500..0x863786FF, leaving 0x86370000..0x86377FFF and
-0x86378100..0x863783FF completely untouched).
+0x86378400..0x863784FF, 0x86378500..0x863786FF, and 0x86378700..0x863788FF, leaving
+0x86370000..0x86377FFF and 0x86378100..0x863783FF completely untouched).
 
 LCD + AF-C pre-shutter 120 fps uses pure 16-bit atomic data-table edits at
 0x86FAF7F8 (table[0][0], slot 0x00) and 0x86FAF8E8 (table[0][12], slot 0x12):
@@ -27,10 +29,13 @@ RAM-only (never touches Flash/EEPROM). Battery pull or `rollback` restores stock
 
 Usage:
     python s5_ttl_fast.py status
-    python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120 [--amb-thresh 38000 --bright-min 6]
+    python s5_ttl_fast.py apply --mode adaptive --fps-mode flash120 [--m-burst] [--amb-thresh 38000 --bright-min 6]
     python s5_ttl_fast.py apply --mode adaptive --fps-mode always120 [--no-bounce-report]
     python s5_ttl_fast.py apply --mode safe-single --fps-mode flash120
     python s5_ttl_fast.py apply --mode stock-opt --fps-mode flash120
+    python s5_ttl_fast.py apply --mode stock --fps-mode stock60 --m-burst
+    python s5_ttl_fast.py mburst-on
+    python s5_ttl_fast.py mburst-off
     python s5_ttl_fast.py rollback
     python s5_ttl_fast.py capture [timeout]
 """
@@ -73,6 +78,39 @@ FLASH120_HOOK_STAGE = bytes.fromhex("00e0")  # b #0x86805a62 (atomically skips 2
 EXT_FLASH_DET_ADDR = 0x08CC1824       # ui_cmd (u16): 0x0106/0x010F/0x0105 (hi=1) when flash mounted & ON, 0x0004 (hi=0) when removed/OFF; updated BEFORE 0x86805A5E & immune to Fn2 preview!
 REQ_SLOTS_ADDR = 0x08AABA48           # req[20]; req[0]=2 lets native 60Hz arbitrator (0x866648C6) re-apply TBL0!
 LIVE_FPS_ADDR = 0x08B44240            # live_fps (u32): 60 or 120
+
+# MBURST v1.4 dedicated 512B cave in verified zero region 0x86378700..0x863788FF
+# (修复闪光灯M档连拍降速: AF-S mechanical H-burst 3.55fps -> ~6.66fps, AF-C stock-like speed;
+#  5-condition is_m_ready() guard ensures TTL/flash-OFF 100% pass-through to stock).
+MBURST_CAVE = 0x86378700
+MBURST_CAVE_SIZE = 0x200
+MBURST_STATE_ADDR = 0x86378880
+MBURST_MAGIC_EN = 0x4D420401          # 'MB' v1.4, bit0 = enabled
+MBURST_FL_BASE = 0x08B441EC           # +0x22B=FLASH_MODE (3=M), +0x231=done, +0x232=ARM_MAIN_FLASH, +0x233=RDY, +0x597=EXIF
+MBURST_DIAG_HNDL = 0x08C9AA98         # u16 == 0x000C when external flash handle valid
+MBURST_FIRE_CFG = 0x090C4B54          # +0x18 (0x090C4B6C) u32 != 0 when M-mode fire pulse configured
+MBURST_CAP_MODE_ADDR = 0x08CD0940     # u32 CAP_MODE (0x0200 mechanical H-burst, 0x0100 single)
+MBURST_LV_MODE_ADDR = 0x08AB1860      # [0x08AB1834 + 0x2C]: 2 = No-LV H-burst (~7fps), 1 = LV 5fps burst
+MBURST_FN_GET_UIFLASH = 0x86844256
+MBURST_FN_EN_A_GATE = 0x866B1816
+MBURST_FN_FLASH_LV_CHK = 0x86514008
+MBURST_FN_IS_FLASH_NEED = 0x86734A10
+MBURST_FN_PRE_ARM_HOOKED = 0x867708C6
+MBURST_FN_HW_TIMER = 0x866C19E2
+
+MBURST_HOOK_SPECS = [
+    (0x86819028, bytes.fromhex("2bf015f9"), "m_capmode_uiflash", "M档连拍: 保持 AF-C 连拍模式不降级为单拍"),
+    (0x866A29B4, bytes.fromhex("a1f14ffc"), "m_capmode_uiflash", "M档连拍: 跳过连拍启动闪光限速设置"),
+    (0x866A28F0, bytes.fromhex("0ef091ff"), "m_upper_gate",      "M档连拍: 放行上层 cmd 0x39 重叠派发"),
+    (0x867207F4, bytes.fromhex("f3f508fc"), "m_burst_lv_gate",   "M档连拍: 解锁 AF-S 无LV高速连拍 (mode=2)"),
+    (0x86720C46, bytes.fromhex("13f0e3fe"), "m_lv_gate",         "M档连拍: 跳过 ARB_STATE==0 LV重建死等"),
+    (0x867363DE, bytes.fromhex("fef717fb"), "m_overlap_skip",    "M档连拍: 跳过重叠帧 State 8 TTL 预闪"),
+    (0x866D1B92, bytes.fromhex("62f03dff"), "m_seq_skip",        "M档连拍: 跳过首张/AF-C State 8 TTL 预闪"),
+    (0x86710F66, bytes.fromhex("5ff0aefc"), "m_arm_hook",        "M档连拍: 帧帧重臂 X-sync 主闪与 EXIF"),
+]
+MBURST_LEGACY_HOOKS_STOCK = {
+    0x86721658: bytes.fromhex("13f0daf9"),  # legacy v1.2 site (must remain stock)
+}
 
 PF1_BUF_ADDR = 0x090C2ADC
 PF2_BUF_ADDR = 0x090C2D32
@@ -797,6 +835,315 @@ def classify_flash120_cave(cave_full):
     return "OTHER"
 
 
+def _enc_ldrb_w(rt, rn, imm12):
+    return struct.pack("<HH", 0xF890 | rn, (rt << 12) | imm12)
+
+
+def _enc_strb_w(rt, rn, imm12):
+    return struct.pack("<HH", 0xF880 | rn, (rt << 12) | imm12)
+
+
+def _enc_push16(regs_mask, lr=False):
+    return struct.pack("<H", 0xB400 | (0x0100 if lr else 0) | regs_mask)
+
+
+def _enc_pop16(regs_mask, pc=False):
+    return struct.pack("<H", 0xBC00 | (0x0100 if pc else 0) | regs_mask)
+
+
+def _enc_pop_w(regs_mask, lr=False, pc=False):
+    m = regs_mask | (0x4000 if lr else 0) | (0x8000 if pc else 0)
+    return struct.pack("<HH", 0xE8BD, m)
+
+
+def decode_thumb_bl_target(src, raw4):
+    """Decode a 32-bit Thumb-2 BL target address, or return None if raw4 is not a BL."""
+    if len(raw4) != 4:
+        return None
+    hw1, hw2 = struct.unpack("<HH", raw4)
+    if (hw1 & 0xF800) != 0xF000 or (hw2 & 0xD000) != 0xD000:
+        return None
+    s = (hw1 >> 10) & 1
+    j1 = (hw2 >> 13) & 1
+    j2 = (hw2 >> 11) & 1
+    i1 = (~(j1 ^ s)) & 1
+    i2 = (~(j2 ^ s)) & 1
+    imm = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1)
+    if s:
+        imm -= 1 << 25
+    return src + 4 + imm
+
+
+def build_mburst_cave(enabled=1):
+    """Build 512-byte Thumb-2 code cave at 0x86378700..0x863788FF for MBURST v1.4 (修复闪光灯M档连拍降速).
+
+    State block @ 0x86378880 (128 B):
+      +0x00 u32 magic_enable     (0x4D420401 = 'MB' v1.4, bit0=enabled)
+      +0x04 u16 upper_hits       (0x866A28F0)
+      +0x06 u16 burst_lv_hits    (0x867207F4 — unlocks mode=2 No-LV H-burst in AF-S!)
+      +0x08 u16 lv_hits          (0x86720C46)
+      +0x0a u16 cap_hits         (0x86819028 & 0x866A29B4)
+      +0x0c u16 skip_hits        (0x867363DE)
+      +0x0e u16 seq_hits         (0x866D1B92)
+      +0x10 u32 arm_hits         (0x86710F66)
+      +0x14 u32 shot_count       (total shots observed at 0x86710F66)
+      +0x18 u8  who_mask         (bit ridx&7: 1=ActorB last at 0x867363DE, 0=ActorA last)
+      +0x19 u8  last_mode
+      +0x1a u8  last_rdy
+      +0x1b u8  last_arm_before
+      +0x1c u32 ring_idx
+      +0x20 u32 ts_arm_ring[8]   (+0x20..+0x3F)
+      +0x40 u32 ts_upper_ring[8] (+0x40..+0x5F)
+      +0x60 u32 ts_skip_ring[8]  (+0x60..+0x7F)
+    """
+    syms = {}
+    for _pass in range(2):
+        buf = bytearray()
+
+        def pc():
+            return MBURST_CAVE + len(buf)
+
+        def mark(name):
+            syms[name] = pc()
+
+        def emit(b):
+            buf.extend(b)
+
+        def addr(name, aligned4=False):
+            if name in syms:
+                return syms[name]
+            p = pc() + 4
+            return (p + 3) & ~3 if aligned4 else p
+
+        # 1. m_capmode_uiflash (0x86819028 & 0x866A29B4)
+        mark("m_capmode_uiflash")
+        emit(_enc_push16((1 << 0) | (1 << 1) | (1 << 4), lr=True))
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("cap_stock")))
+        emit(struct.pack("<H", 0x8961))          # ldrh r1, [r4, #0x0a] (cap_hits)
+        emit(struct.pack("<H", 0x3101))          # adds r1, #1
+        emit(struct.pack("<H", 0x8161))          # strh r1, [r4, #0x0a]
+        emit(struct.pack("<H", 0x2005))          # movs r0, #5
+        emit(struct.pack("<H", 0xB002))          # add sp, #8
+        emit(_enc_pop16(1 << 4, pc=True))
+        mark("cap_stock")
+        emit(_enc_pop_w((1 << 0) | (1 << 1) | (1 << 4), lr=True))
+        emit(bw(pc(), MBURST_FN_GET_UIFLASH))
+
+        # 2. m_burst_lv_gate (0x867207F4: bl 0x86514008)
+        mark("m_burst_lv_gate")
+        emit(_enc_push16(1 << 4, lr=True))
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("blv_stock")))
+        emit(struct.pack("<H", 0x88E1))          # ldrh r1, [r4, #0x06] (burst_lv_hits)
+        emit(struct.pack("<H", 0x3101))          # adds r1, #1
+        emit(struct.pack("<H", 0x80E1))          # strh r1, [r4, #0x06]
+        emit(struct.pack("<H", 0x2000))          # movs r0, #0
+        emit(_enc_pop16(1 << 4, pc=True))
+        mark("blv_stock")
+        emit(_enc_pop_w(1 << 4, lr=True))
+        emit(bw(pc(), MBURST_FN_FLASH_LV_CHK))
+
+        # 3. m_upper_gate (0x866A28F0)
+        mark("m_upper_gate")
+        emit(_enc_push16(1 << 4, lr=True))
+        emit(_ldr_pc16(pc(), 4, addr("lit_state", True)))
+        emit(bl(pc(), MBURST_FN_HW_TIMER))
+        emit(struct.pack("<H", 0x69E1))          # ldr r1, [r4, #0x1c] (ring_idx)
+        emit(struct.pack("<HH", 0xF001, 0x0207)) # and.w r2, r1, #7
+        emit(struct.pack("<HH", 0xF104, 0x0340)) # add.w r3, r4, #0x40
+        emit(struct.pack("<HH", 0xF843, 0x0022)) # str.w r0, [r3, r2, lsl #2]
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("upper_stock")))
+        emit(struct.pack("<H", 0x88A1))          # ldrh r1, [r4, #4] (upper_hits)
+        emit(struct.pack("<H", 0x3101))          # adds r1, #1
+        emit(struct.pack("<H", 0x80A1))          # strh r1, [r4, #4]
+        emit(struct.pack("<H", 0x2000))          # movs r0, #0
+        emit(_enc_pop16(1 << 4, pc=True))
+        mark("upper_stock")
+        emit(_enc_pop_w(1 << 4, lr=True))
+        emit(bw(pc(), MBURST_FN_EN_A_GATE))
+
+        # 4. m_lv_gate (0x86720C46)
+        mark("m_lv_gate")
+        emit(_enc_push16(1 << 4, lr=True))
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("skip_stock")))
+        emit(struct.pack("<H", 0x8921))          # ldrh r1, [r4, #0x08] (lv_hits)
+        emit(struct.pack("<H", 0x3101))          # adds r1, #1
+        emit(struct.pack("<H", 0x8121))          # strh r1, [r4, #0x08]
+        emit(struct.pack("<H", 0x2000))          # movs r0, #0
+        emit(_enc_pop16(1 << 4, pc=True))
+
+        # 5. m_seq_skip (0x866D1B92)
+        mark("m_seq_skip")
+        emit(_enc_push16(1 << 4, lr=True))
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("skip_stock")))
+        emit(struct.pack("<H", 0x89E1))          # ldrh r1, [r4, #0x0e] (seq_hits)
+        emit(struct.pack("<H", 0x3101))          # adds r1, #1
+        emit(struct.pack("<H", 0x81E1))          # strh r1, [r4, #0x0e]
+        emit(bl(pc(), MBURST_FN_HW_TIMER))
+        emit(struct.pack("<H", 0x69E1))
+        emit(struct.pack("<HH", 0xF001, 0x0207))
+        emit(struct.pack("<HH", 0xF104, 0x0360))
+        emit(struct.pack("<HH", 0xF843, 0x0022))
+        emit(struct.pack("<H", 0x2000))
+        emit(_enc_pop16(1 << 4, pc=True))
+
+        # 6. m_overlap_skip (0x867363DE)
+        mark("m_overlap_skip")
+        emit(_enc_push16((1 << 4) | (1 << 5) | (1 << 6), lr=True))
+        emit(struct.pack("<H", 0x0005))          # movs r5, r0
+        emit(_ldr_pc16(pc(), 4, addr("lit_state", True)))
+        emit(bl(pc(), MBURST_FN_HW_TIMER))
+        emit(struct.pack("<H", 0x69E1))
+        emit(struct.pack("<HH", 0xF001, 0x0207))
+        emit(struct.pack("<HH", 0xF104, 0x0360))
+        emit(struct.pack("<HH", 0xF843, 0x0022))
+        emit(struct.pack("<H", 0x2301))          # movs r3, #1
+        emit(struct.pack("<H", 0x4093))          # lsls r3, r2
+        emit(struct.pack("<H", 0x7E21))          # ldrb r1, [r4, #0x18]
+        emit(struct.pack("<H", 0x4399))          # bics r1, r3
+        emit(_cbz16(pc(), 5, addr("who_clr")))
+        emit(struct.pack("<H", 0x4319))          # orrs r1, r3
+        mark("who_clr")
+        emit(struct.pack("<H", 0x7621))          # strb r1, [r4, #0x18]
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("ovl_stock")))
+        emit(struct.pack("<H", 0x89A1))          # ldrh r1, [r4, #0x0c] (skip_hits)
+        emit(struct.pack("<H", 0x3101))
+        emit(struct.pack("<H", 0x81A1))
+        emit(struct.pack("<H", 0x2000))
+        emit(_enc_pop16((1 << 4) | (1 << 5) | (1 << 6), pc=True))
+        mark("ovl_stock")
+        emit(_enc_pop_w((1 << 4) | (1 << 5) | (1 << 6), lr=True))
+        emit(bw(pc(), MBURST_FN_IS_FLASH_NEED))
+
+        mark("skip_stock")
+        emit(_enc_pop_w(1 << 4, lr=True))
+        emit(bw(pc(), MBURST_FN_IS_FLASH_NEED))
+
+        # 7. m_arm_hook (0x86710F66)
+        mark("m_arm_hook")
+        emit(_enc_push16((1 << 4) | (1 << 5) | (1 << 6), lr=True))
+        emit(_ldr_pc16(pc(), 4, addr("lit_state", True)))
+        emit(_ldr_pc16(pc(), 5, addr("lit_flbase", True)))
+        emit(_enc_ldrb_w(0, 5, 0x22B))           # FLASH_MODE
+        emit(struct.pack("<H", 0x7660))          # strb r0, [r4, #0x19]
+        emit(_enc_ldrb_w(1, 5, 0x233))           # FLASH_FIRE_RDY
+        emit(struct.pack("<H", 0x76A1))          # strb r1, [r4, #0x1a]
+        emit(_enc_ldrb_w(2, 5, 0x232))           # ARM_MAIN_FLASH before
+        emit(struct.pack("<H", 0x76E2))          # strb r2, [r4, #0x1b]
+        emit(struct.pack("<H", 0x6962))          # shot_count++
+        emit(struct.pack("<H", 0x3201))
+        emit(struct.pack("<H", 0x6162))
+        emit(bl(pc(), addr("is_m_ready")))
+        emit(_cbz16(pc(), 0, addr("arm_log_ts")))
+        emit(struct.pack("<H", 0x2201))
+        emit(_enc_strb_w(2, 5, 0x232))           # ARM_MAIN_FLASH = 1
+        emit(_enc_strb_w(2, 5, 0x231))           # done = 1
+        emit(_enc_strb_w(2, 5, 0x597))           # EXIF flash fired = 1
+        emit(struct.pack("<H", 0x6922))          # arm_hits++
+        emit(struct.pack("<H", 0x3201))
+        emit(struct.pack("<H", 0x6122))
+        mark("arm_log_ts")
+        emit(bl(pc(), MBURST_FN_HW_TIMER))
+        emit(struct.pack("<H", 0x69E1))          # ring_idx
+        emit(struct.pack("<HH", 0xF001, 0x0207))
+        emit(struct.pack("<HH", 0xF104, 0x0320))
+        emit(struct.pack("<HH", 0xF843, 0x0022))
+        emit(struct.pack("<H", 0x3101))          # ring_idx++
+        emit(struct.pack("<H", 0x61E1))
+        emit(_enc_pop_w((1 << 4) | (1 << 5) | (1 << 6), lr=True))
+        emit(bw(pc(), MBURST_FN_PRE_ARM_HOOKED))
+
+        # 8. is_m_ready() — 5-condition safety guard (sets r4=STATE)
+        mark("is_m_ready")
+        emit(_ldr_pc16(pc(), 4, addr("lit_state", True)))
+        emit(struct.pack("<H", 0x7820))          # ldrb r0, [r4, #0] (enabled)
+        emit(_cbz16(pc(), 0, addr("ready_no")))
+        emit(_ldr_pc16(pc(), 1, addr("lit_flbase", True)))
+        emit(_enc_ldrb_w(0, 1, 0x233))           # FLASH_FIRE_RDY
+        emit(_cbz16(pc(), 0, addr("ready_no")))
+        emit(_enc_ldrb_w(0, 1, 0x22B))           # FLASH_MODE
+        emit(struct.pack("<H", 0x2803))          # cmp r0, #3 (M-mode)
+        emit(_bcond16(pc(), 1, addr("ready_no")))
+        emit(_ldr_pc16(pc(), 1, addr("lit_diag", True)))
+        emit(struct.pack("<H", 0x8808))          # ldrh r0, [r1, #0] (DIAG_HNDL)
+        emit(struct.pack("<H", 0x280C))          # cmp r0, #0x0c
+        emit(_bcond16(pc(), 1, addr("ready_no")))
+        emit(_ldr_pc16(pc(), 1, addr("lit_firecfg", True)))
+        emit(struct.pack("<H", 0x6988))          # ldr r0, [r1, #0x18] (FIRE_CFG pulse)
+        emit(_cbz16(pc(), 0, addr("ready_no")))
+        emit(struct.pack("<H", 0x2001))          # movs r0, #1
+        emit(struct.pack("<H", 0x4770))          # bx lr
+        mark("ready_no")
+        emit(struct.pack("<H", 0x2000))          # movs r0, #0
+        emit(struct.pack("<H", 0x4770))          # bx lr
+
+        while len(buf) & 3:
+            emit(b"\x00\x00")
+
+        mark("lit_state")
+        emit(struct.pack("<I", MBURST_STATE_ADDR))
+        mark("lit_flbase")
+        emit(struct.pack("<I", MBURST_FL_BASE))
+        mark("lit_diag")
+        emit(struct.pack("<I", MBURST_DIAG_HNDL))
+        mark("lit_firecfg")
+        emit(struct.pack("<I", MBURST_FIRE_CFG))
+
+        assert len(buf) <= (MBURST_STATE_ADDR - MBURST_CAVE), (
+            f"MBURST code overflow: {len(buf)} > {MBURST_STATE_ADDR - MBURST_CAVE}"
+        )
+        while len(buf) < (MBURST_STATE_ADDR - MBURST_CAVE):
+            emit(b"\x00")
+
+        magic = (MBURST_MAGIC_EN & ~1) | (1 if enabled else 0)
+        emit(struct.pack("<I", magic))
+        emit(b"\x00" * (MBURST_CAVE_SIZE - len(buf)))
+
+    assert len(buf) == MBURST_CAVE_SIZE
+    return bytes(buf), syms
+
+
+def build_mburst_hook_patches(syms=None):
+    if syms is None:
+        syms = MBURST_SYMS
+    return {addr: bl(addr, syms[sym]) for addr, _, sym, _ in MBURST_HOOK_SPECS}
+
+
+_MBURST_REF_CAVE, MBURST_SYMS = build_mburst_cave(enabled=1)
+MBURST_CODE_LEN = MBURST_SYMS["lit_firecfg"] + 4 - MBURST_CAVE
+MBURST_HOOK_PATCHES = build_mburst_hook_patches(MBURST_SYMS)
+
+
+def is_valid_mburst_hook_bytes(addr, got, stock):
+    if len(got) != 4:
+        return False
+    if got == stock or got == MBURST_HOOK_PATCHES.get(addr):
+        return True
+    tgt = decode_thumb_bl_target(addr, got)
+    return tgt is not None and (MBURST_CAVE <= tgt < MBURST_CAVE + MBURST_CAVE_SIZE)
+
+
+def classify_mburst_cave(cave_full):
+    if len(cave_full) != MBURST_CAVE_SIZE:
+        return "OTHER"
+    if all(b == 0 for b in cave_full):
+        return "ZERO"
+    if cave_full[:MBURST_CODE_LEN] == _MBURST_REF_CAVE[:MBURST_CODE_LEN]:
+        return "MBURST_V14"
+    if any((struct.unpack_from("<I", cave_full, off)[0] >> 16) == 0x4D42 for off in (0x100, 0x120, 0x140, 0x160, 0x180)):
+        return "MBURST_OLD"
+    return "OTHER"
+
+
+def mburst_ticks_to_ms(t_prev, t_cur):
+    return ((t_prev - t_cur) & 0xFFFFFFFF) * 32.0 / 54000.0
+
+
 B_CAVE = bw(0x864C9604, CAVE)
 BL_GET_PF = bl(0x864C90CA, ADAPTIVE_GET_PF)
 BL_OUT6_ENTRY = bl(0x864C923E, ADAPTIVE_OUT6_ENTRY)
@@ -834,7 +1181,7 @@ PATCH_SPECS = [
     (0x864C98F6, bytes.fromhex("38b1"),     {bytes.fromhex("38b1"), bytes.fromhex("07e0")},                                        "merge out=3->out=4 at 120fps without killing [sp,#0x74]"),
 ]
 
-VALID_MODES = ("stock-opt", "safe-single", "adaptive")
+VALID_MODES = ("stock-opt", "safe-single", "adaptive", "stock")
 
 
 def is_valid_patch_bytes(addr, got):
@@ -851,6 +1198,10 @@ def is_valid_patch_bytes(addr, got):
 def build_mode_patches(mode, pf_power=None, no_min_clamp=False):
     if mode not in VALID_MODES:
         raise ValueError(f"Unknown mode: {mode}. Expected one of {VALID_MODES}")
+    if mode == "stock":
+        if pf_power is not None or no_min_clamp:
+            raise ValueError("--pf-power / --no-min-clamp cannot be combined with --mode stock")
+        return {addr: orig for addr, orig, _, _ in PATCH_SPECS}, "NONE"
     if pf_power is not None and not (1 <= pf_power <= 4095):
         raise ValueError(f"--pf-power must be between 1 and 4095 (got {pf_power})")
     if mode == "adaptive" and pf_power is not None:
@@ -1035,7 +1386,14 @@ def format_pf_buf(label, buf):
 
 
 def detect_mode_info(
-    cur_map, cave_tag, tbl_tag, tbl18_tag="STOCK", flash120_tag="ZERO", flash120_hooked=False, adapt_tag="ZERO"
+    cur_map,
+    cave_tag,
+    tbl_tag,
+    tbl18_tag="STOCK",
+    flash120_tag="ZERO",
+    flash120_hooked=False,
+    adapt_tag="ZERO",
+    mburst_active=False,
 ):
     stock_map = {addr: orig for addr, orig, _, _ in PATCH_SPECS}
     if flash120_hooked and flash120_tag in ("FLASH120_EVF", "FLASH120_DFD"):
@@ -1059,6 +1417,7 @@ def detect_mode_info(
     no_min_clamp = (cur_map[0x864C9034] == bytes.fromhex("00e0"))
     pwr_imm = decode_movw_r0(cur_map[0x864C90CA])
     eff_pwr = pwr_imm if cur_map[0x864C90C8] == bytes.fromhex("00bf") else 150
+    mb_suffix = " + M-BURST v1.4" if mburst_active else ""
 
     if cur_map == stock_map and tbl_tag == "STOCK" and tbl18_tag == "STOCK" and not flash120_hooked:
         return {
@@ -1068,7 +1427,8 @@ def detect_mode_info(
             "no_min_clamp": no_min_clamp,
             "pf_power": eff_pwr,
             "pf_custom": False,
-            "summary": "STOCK (dual ~185ms)",
+            "m_burst": bool(mburst_active),
+            "summary": f"STOCK (dual ~185ms){mb_suffix}",
         }
 
     if (
@@ -1088,7 +1448,8 @@ def detect_mode_info(
             "no_min_clamp": no_min_clamp,
             "pf_power": None,
             "pf_custom": False,
-            "summary": f"ADAPTIVE-{ver} ({fps_tag}, Sv-Av-Dv + bounce/dist-guard + dynamic -2EV)",
+            "m_burst": bool(mburst_active),
+            "summary": f"ADAPTIVE-{ver} ({fps_tag}, Sv-Av-Dv + bounce/dist-guard + dynamic -2EV){mb_suffix}",
         }
 
     if (
@@ -1105,7 +1466,8 @@ def detect_mode_info(
             "no_min_clamp": no_min_clamp,
             "pf_power": None,
             "pf_custom": False,
-            "summary": f"ADAPTIVE-old ({fps_tag}, legacy cave @0x86378000)",
+            "m_burst": bool(mburst_active),
+            "summary": f"ADAPTIVE-old ({fps_tag}, legacy cave @0x86378000){mb_suffix}",
         }
 
     no_split = (cur_map[0x864C9080] == bytes.fromhex("0020")) or (cur_map[0x864C98F6] == bytes.fromhex("07e0"))
@@ -1115,18 +1477,22 @@ def detect_mode_info(
     skip_out3 = cur_map[0x864C9604] == B_CAVE and cave_tag in ("STUB", "ADAPTIVE_OLD")
     keep_out3 = cur_map[0x864C9604] == bytes.fromhex("0320cfe0")
 
-    if no_split and not single and keep_ae and keep_out3:
+    if cur_map == stock_map:
+        mode_id = "stock"
+        pf_custom = False
+        summary = f"STOCK ({fps_tag}){mb_suffix}"
+    elif no_split and not single and keep_ae and keep_out3:
         mode_id = "stock-opt"
         pf_custom = (cur_map[0x864C90C8] == bytes.fromhex("00bf"))
-        summary = f"STOCK-OPT (dual {fps_tag}, pf1={eff_pwr}, ~80-95ms)"
+        summary = f"STOCK-OPT (dual {fps_tag}, pf1={eff_pwr}, ~80-95ms){mb_suffix}"
     elif no_split and single and keep_ae and skip_out3:
         mode_id = "safe-single"
         pf_custom = (eff_pwr != 280)
-        summary = f"SAFE-SINGLE ({fps_tag}, pf1={eff_pwr}, -2EV kept, ~45-59ms)"
+        summary = f"SAFE-SINGLE ({fps_tag}, pf1={eff_pwr}, -2EV kept, ~45-59ms){mb_suffix}"
     else:
         mode_id = "custom"
         pf_custom = (cur_map[0x864C90C8] == bytes.fromhex("00bf"))
-        summary = f"CUSTOM/MIXED (fps={fps_tag}, cave={cave_tag}, pf1={eff_pwr})"
+        summary = f"CUSTOM/MIXED (fps={fps_tag}, cave={cave_tag}, pf1={eff_pwr}){mb_suffix}"
 
     return {
         "mode_id": mode_id,
@@ -1135,6 +1501,7 @@ def detect_mode_info(
         "no_min_clamp": no_min_clamp,
         "pf_power": eff_pwr,
         "pf_custom": pf_custom,
+        "m_burst": bool(mburst_active),
         "summary": summary,
     }
 
@@ -1218,8 +1585,86 @@ def read_status_snapshot(svc):
             "dfd120": bool(dfd_flag),
             "pending_nudge": pend_nudge,
         }
+
+    # MBURST v1.4 (修复闪光灯M档连拍降速)
+    mb_cave = rd(svc, MBURST_CAVE, MBURST_CAVE_SIZE)
+    mb_tag = classify_mburst_cave(mb_cave)
+    mb_hooks = []
+    mb_hooked_count = 0
+    for addr, orig, _sym, desc in MBURST_HOOK_SPECS:
+        got = rb(svc, addr, 4)
+        if got == MBURST_HOOK_PATCHES[addr]:
+            htag = "MBURST"
+            mb_hooked_count += 1
+        elif got == orig:
+            htag = "STOCK"
+        elif is_valid_mburst_hook_bytes(addr, got, orig):
+            htag = "MB-OLD"
+        else:
+            htag = f"UNK({got.hex()})"
+        mb_hooks.append({"addr": addr, "orig": orig, "got": got, "tag": htag, "desc": desc})
+
+    cap_mode_live = struct.unpack("<I", rd(svc, MBURST_CAP_MODE_ADDR, 4))[0]
+    burst_lv_mode_live = struct.unpack("<I", rd(svc, MBURST_LV_MODE_ADDR, 4))[0]
+    mb_state = None
+    mb_enabled = False
+    if mb_tag == "MBURST_V14":
+        magic, uh, bh, lh, ch, sh, qh, ah, sc, wm, lm, lr, la, ridx = struct.unpack_from(
+            "<IHHHHHHIIBBBBI", mb_cave, MBURST_STATE_ADDR - MBURST_CAVE
+        )
+        mb_enabled = bool(magic & 1)
+        ts_arm = struct.unpack_from("<8I", mb_cave, MBURST_STATE_ADDR - MBURST_CAVE + 0x20)
+        ts_up = struct.unpack_from("<8I", mb_cave, MBURST_STATE_ADDR - MBURST_CAVE + 0x40)
+        ts_sk = struct.unpack_from("<8I", mb_cave, MBURST_STATE_ADDR - MBURST_CAVE + 0x60)
+        n_ring = min(ridx, 8)
+        burst_dts = []
+        if n_ring >= 2:
+            idxs = [(ridx - n_ring + i) & 7 for i in range(n_ring)]
+            all_dts = [mburst_ticks_to_ms(ts_arm[idxs[i - 1]], ts_arm[idxs[i]]) for i in range(1, n_ring)]
+            burst_dts = [dt for dt in all_dts if 40.0 <= dt < 1500.0]
+        avg_ms = (sum(burst_dts) / len(burst_dts)) if burst_dts else None
+        avg_fps = (1000.0 / avg_ms) if avg_ms else None
+        mb_state = {
+            "magic": magic,
+            "enabled": mb_enabled,
+            "upper_hits": uh,
+            "burst_lv_hits": bh,
+            "lv_hits": lh,
+            "cap_hits": ch,
+            "skip_hits": sh,
+            "seq_hits": qh,
+            "arm_hits": ah,
+            "shot_count": sc,
+            "who_mask": wm,
+            "last_mode": lm,
+            "last_rdy": lr,
+            "last_arm_before": la,
+            "ring_idx": ridx,
+            "burst_intervals": len(burst_dts),
+            "avg_ms": avg_ms,
+            "avg_fps": avg_fps,
+        }
+    mb_active = (mb_tag == "MBURST_V14") and (mb_hooked_count == len(MBURST_HOOK_SPECS)) and mb_enabled
+    mburst_info = {
+        "cave_tag": mb_tag,
+        "hooks": mb_hooks,
+        "hooked_count": mb_hooked_count,
+        "total_hooks": len(MBURST_HOOK_SPECS),
+        "active": mb_active,
+        "cap_mode": cap_mode_live,
+        "burst_lv_mode": burst_lv_mode_live,
+        "state": mb_state,
+    }
+
     mode_info = detect_mode_info(
-        cur_map, cave_tag, tbl_tag, tbl18_tag, f120_tag, f120_hooked, adapt_tag=adapt_tag
+        cur_map,
+        cave_tag,
+        tbl_tag,
+        tbl18_tag,
+        f120_tag,
+        f120_hooked,
+        adapt_tag=adapt_tag,
+        mburst_active=mb_active,
     )
 
     adaptive_state = None
@@ -1351,6 +1796,7 @@ def read_status_snapshot(svc):
             "hooked": f120_hooked,
             "state": f120_state,
         },
+        "mburst": mburst_info,
         "mode_info": mode_info,
         "adaptive": adaptive_state,
         "liveview": {
@@ -1416,6 +1862,28 @@ def print_status(svc, snap=None, log_fn=print):
             )
         else:
             log_fn(f"  FLASH120  : [{f120['cave_tag']}] hook={f120['hook_got'].hex()}")
+    mb = snap.get("mburst")
+    if mb is not None and (mb["cave_tag"] != "ZERO" or mb["hooked_count"] > 0):
+        st = mb["state"]
+        act_s = "ACTIVE" if mb["active"] else ("PARTIAL" if mb["hooked_count"] > 0 else "INACTIVE")
+        lv_s = "2(No-LV ~7fps)" if mb["burst_lv_mode"] == 2 else ("1(LV 5fps)" if mb["burst_lv_mode"] == 1 else str(mb["burst_lv_mode"]))
+        if st:
+            fps_s = (
+                f" | recent={st['avg_ms']:.1f}ms ({st['avg_fps']:.2f}fps, {st['burst_intervals']}段)"
+                if st["avg_ms"] is not None
+                else ""
+            )
+            log_fn(
+                f"  M-BURST   : [{mb['cave_tag']}] {act_s} ({mb['hooked_count']}/{mb['total_hooks']} hooks) "
+                f"| cap_mode={mb['cap_mode']:#06x} lv_mode={lv_s} "
+                f"| blv={st['burst_lv_hits']} cap={st['cap_hits']} up={st['upper_hits']} lv={st['lv_hits']} "
+                f"seq={st['seq_hits']} skip={st['skip_hits']} arm={st['arm_hits']} shots={st['shot_count']}{fps_s}"
+            )
+        else:
+            log_fn(
+                f"  M-BURST   : [{mb['cave_tag']}] {act_s} ({mb['hooked_count']}/{mb['total_hooks']} hooks) "
+                f"| cap_mode={mb['cap_mode']:#06x} lv_mode={lv_s}"
+            )
     log_fn(f"  PATCH MODE: {snap['mode_info']['summary']}")
 
     ad = snap["adaptive"]
@@ -1558,6 +2026,100 @@ def _install_flash120(svc, dfd120=False, log_fn=print):
         log_fn(f"  Patched FLASH120 hook {FLASH120_HOOK_ADDR:#010x} -> {BL_FLASH120.hex()} (staged) OK")
 
 
+def _install_mburst(svc, log_fn=print):
+    """Safely deploy MBURST v1.4 (修复闪光灯M档连拍降速) into 0x86378700..0x863788FF."""
+    # Validate legacy v1.2 hook site (keep stock)
+    for addr, stock in MBURST_LEGACY_HOOKS_STOCK.items():
+        cur = rb(svc, addr, 4)
+        if cur != stock:
+            if not is_valid_mburst_hook_bytes(addr, cur, stock):
+                raise SystemExit(f"ABORT: unexpected bytes {cur.hex()} at legacy M-burst site {addr:#010x}!")
+            wb(svc, addr, stock)
+            log_fn(f"  Restored legacy M-burst hook {addr:#010x} -> {stock.hex()} OK")
+
+    # Validate all 8 hook sites before modifying anything
+    cur_hooks = {}
+    for addr, stock, _, _ in MBURST_HOOK_SPECS:
+        cur = rb(svc, addr, 4)
+        if not is_valid_mburst_hook_bytes(addr, cur, stock):
+            raise SystemExit(
+                f"ABORT: unexpected bytes {cur.hex()} at M-burst hook {addr:#010x} (expected {stock.hex()})!"
+            )
+        cur_hooks[addr] = cur
+
+    cur_cave = rd(svc, MBURST_CAVE, MBURST_CAVE_SIZE)
+    cave_tag = classify_mburst_cave(cur_cave)
+    if cave_tag == "OTHER":
+        raise SystemExit(
+            f"ABORT: M-burst cave {MBURST_CAVE:#010x}..{MBURST_CAVE + MBURST_CAVE_SIZE - 1:#010x} contains unknown bytes!"
+        )
+    if cave_tag == "MBURST_OLD" and (struct.unpack_from("<I", cur_cave, 0x180)[0] >> 16) != 0x4D42:
+        if cur_cave[0x1E0:] != b"\x00" * 0x20:
+            raise SystemExit("ABORT: M-burst cave tail 0x863788E0..0x863788FF is non-zero!")
+
+    need_cave_rewrite = (cave_tag != "MBURST_V14")
+    if need_cave_rewrite:
+        # Unhook all 8 sites FIRST before writing cave instructions
+        for addr, stock, _, _ in MBURST_HOOK_SPECS:
+            if cur_hooks[addr] != stock:
+                wb(svc, addr, stock)
+                cur_hooks[addr] = stock
+        n = _write_cave_diff_at(svc, MBURST_CAVE, _MBURST_REF_CAVE)
+        log_fn(f"  Wrote MBURST v1.4 cave @{MBURST_CAVE:#010x} ({n}B updated) OK")
+    else:
+        cur_magic = struct.unpack_from("<I", cur_cave, MBURST_STATE_ADDR - MBURST_CAVE)[0]
+        if cur_magic != MBURST_MAGIC_EN:
+            wb(svc, MBURST_STATE_ADDR, struct.pack("<I", MBURST_MAGIC_EN))
+            log_fn(f"  Enabled MBURST v1.4 state magic @{MBURST_STATE_ADDR:#010x} -> {MBURST_MAGIC_EN:#010x} OK")
+        else:
+            log_fn(f"  MBURST v1.4 cave @{MBURST_CAVE:#010x} already up to date (preserving counters)")
+
+    installed = 0
+    for addr, _stock, sym, _desc in MBURST_HOOK_SPECS:
+        pb = MBURST_HOOK_PATCHES[addr]
+        if cur_hooks[addr] != pb:
+            wb(svc, addr, pb)
+            installed += 1
+            log_fn(f"  Patched M-burst {addr:#010x} -> {pb.hex()} ({sym}) OK")
+    if installed == 0:
+        log_fn(f"  All {len(MBURST_HOOK_SPECS)} MBURST v1.4 hooks already installed OK")
+
+
+def _detach_mburst(svc, log_fn=print):
+    """Safely unhook all 8 MBURST v1.4 hooks (plus legacy v1.2 site) and zero 0x86378700..0x863788FF."""
+    for addr, stock in MBURST_LEGACY_HOOKS_STOCK.items():
+        cur = rb(svc, addr, 4)
+        if cur != stock:
+            if not is_valid_mburst_hook_bytes(addr, cur, stock):
+                raise SystemExit(f"ABORT: unexpected bytes {cur.hex()} at legacy M-burst site {addr:#010x}!")
+            wb(svc, addr, stock)
+            log_fn(f"  Restored legacy M-burst hook {addr:#010x} -> {stock.hex()} OK")
+
+    for addr, stock, _, _ in MBURST_HOOK_SPECS:
+        cur = rb(svc, addr, 4)
+        if cur != stock:
+            if not is_valid_mburst_hook_bytes(addr, cur, stock):
+                raise SystemExit(f"ABORT: unexpected bytes {cur.hex()} at M-burst hook {addr:#010x}!")
+            wb(svc, addr, stock)
+            log_fn(f"  Restored M-burst hook {addr:#010x} -> {stock.hex()} OK")
+
+    cur_cave = rd(svc, MBURST_CAVE, MBURST_CAVE_SIZE)
+    cave_tag = classify_mburst_cave(cur_cave)
+    if cave_tag in ("MBURST_V14", "MBURST_OLD"):
+        n = _write_cave_diff_at(svc, MBURST_CAVE, bytes(MBURST_CAVE_SIZE))
+        log_fn(f"  Zeroed MBURST cave {MBURST_CAVE:#010x} ({n}B) OK")
+
+
+def cmd_mburst(svc, enable=True, log_fn=print):
+    """Standalone toggle for 修复闪光灯M档连拍降速 (MBURST v1.4) without modifying TTL/FPS patches."""
+    if enable:
+        _install_mburst(svc, log_fn=log_fn)
+        log_fn("ENABLED MBURST v1.4 (修复闪光灯M档连拍降速): AF-S ~6.66fps / AF-C stock-like speed, TTL/OFF pass-through.")
+    else:
+        _detach_mburst(svc, log_fn=log_fn)
+        log_fn("DISABLED MBURST v1.4 (修复闪光灯M档连拍降速): all 8 hooks & cave restored to STOCK.")
+
+
 def _nudge_slot0_if_active(svc, log_fn=print):
     """Trigger native 60Hz arbitrator (0x866648C6 -> 0x866646B4) to immediately re-apply TBL0 without EVF/MENU."""
     req0 = struct.unpack("<I", rd(svc, REQ_SLOTS_ADDR, 4))[0]
@@ -1581,6 +2143,7 @@ def cmd_apply(
     pf_high=DEFAULT_ADAPTIVE_PF_HIGH,
     pf_fallback=DEFAULT_ADAPTIVE_PF_FALLBACK,
     bounce_report=True,
+    m_burst=False,
     log_fn=print,
 ):
     if fps_mode not in VALID_FPS_MODES:
@@ -1685,6 +2248,11 @@ def cmd_apply(
         set_tbl18(svc, p18, log_fn=log_fn)
         _nudge_slot0_if_active(svc, log_fn=log_fn)
 
+    if m_burst:
+        _install_mburst(svc, log_fn=log_fn)
+    else:
+        _detach_mburst(svc, log_fn=log_fn)
+
     extra = []
     if mode == "adaptive":
         extra.append(f"amb_thresh={amb_thresh}, bright_min={bright_min}, bounce_report={'ON' if bounce_report else 'OFF'}")
@@ -1696,6 +2264,8 @@ def cmd_apply(
         extra.append(f"pf_power={pf_power}")
     if no_min_clamp:
         extra.append("no_min_clamp")
+    if m_burst:
+        extra.append("m_burst=v1.4")
     note = (", " + ", ".join(extra)) if extra else ""
     exp_idle = 120 if p0 != "STOCK" else 60
     log_fn(f"APPLIED mode={mode}{note}, fps_mode={fps_mode} (tbl0={p0}, tbl18={p18}). (If idle live_fps != {exp_idle}, toggle EVF/MENU once.)")
@@ -1711,6 +2281,7 @@ def cmd_rollback(svc, log_fn=print):
         if not is_valid_patch_bytes(addr, got):
             raise SystemExit(f"ABORT: unexpected bytes {got.hex()} at {addr:#010x}!")
     # Restore hooks FIRST, then zero caves, then restore data tables
+    _detach_mburst(svc, log_fn=log_fn)
     _detach_flash120(svc, log_fn=log_fn)
     for addr, orig, _, _ in PATCH_SPECS:
         wb(svc, addr, orig)
@@ -1807,6 +2378,14 @@ def parse_opt_value(args, flag):
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(
+            "Usage: python s5_ttl_fast.py [status | apply [--mode adaptive|safe-single|stock-opt|stock] "
+            "[--fps-mode flash120|always120|eco120|stock60] [--m-burst|--no-m-burst] "
+            "[--amb-thresh N] [--bright-min N] [--pf-low N] [--pf-mid N] [--pf-high N] [--pf-fallback N] "
+            "[--no-bounce-report] [--pf-power N] [--no-min-clamp] [--dfd120] | mburst-on | mburst-off | rollback | capture [sec]]"
+        )
+        return
     settle = 0.0005 if cmd == "capture" else 0.005
     svc = s5svc.Service(settle=settle)
     try:
@@ -1833,6 +2412,7 @@ def main():
             fps_mode = parse_opt_value(args, "--fps-mode")
             if fps_mode is None:
                 fps_mode = "stock60" if "--no-lcd120" in args else "always120"
+            m_burst = ("--m-burst" in args) and ("--no-m-burst" not in args)
             cmd_apply(
                 svc,
                 mode=mode,
@@ -1847,7 +2427,12 @@ def main():
                 pf_high=pf_high,
                 pf_fallback=pf_fallback,
                 bounce_report=("--no-bounce-report" not in args),
+                m_burst=m_burst,
             )
+        elif cmd == "mburst-on":
+            cmd_mburst(svc, enable=True)
+        elif cmd == "mburst-off":
+            cmd_mburst(svc, enable=False)
         elif cmd == "rollback":
             cmd_rollback(svc)
         elif cmd == "capture":
@@ -1855,7 +2440,7 @@ def main():
             cmd_capture(svc, timeout)
         else:
             raise SystemExit(
-                "Usage: python s5_ttl_fast.py [status | apply [--mode adaptive|safe-single|stock-opt] [--fps-mode flash120|always120|eco120|stock60] [--amb-thresh N] [--bright-min N] [--pf-low N] [--pf-mid N] [--pf-high N] [--pf-fallback N] [--no-bounce-report] [--pf-power N] [--no-min-clamp] [--dfd120] | rollback | capture [sec]]"
+                "Usage: python s5_ttl_fast.py [status | apply [--mode adaptive|safe-single|stock-opt|stock] [--fps-mode flash120|always120|eco120|stock60] [--m-burst|--no-m-burst] [--amb-thresh N] [--bright-min N] [--pf-low N] [--pf-mid N] [--pf-high N] [--pf-fallback N] [--no-bounce-report] [--pf-power N] [--no-min-clamp] [--dfd120] | mburst-on | mburst-off | rollback | capture [sec]]"
             )
     finally:
         svc.close()
